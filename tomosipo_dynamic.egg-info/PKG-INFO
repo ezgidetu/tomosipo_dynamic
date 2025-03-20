@@ -1,7 +1,0 @@
-Metadata-Version: 2.1
-Name: tomosipo_dynamic
-Version: 0.1.0
-Summary: Dynamic extensions for Tomosipo
-Requires-Dist: tomosipo
-Requires-Dist: torch
-Requires-Dist: numpy

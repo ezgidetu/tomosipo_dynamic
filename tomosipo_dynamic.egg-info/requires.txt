@@ -1,3 +1,0 @@
-tomosipo
-torch
-numpy
