@@ -6,7 +6,7 @@ def is_timestackedvolume(g):
     return isinstance(g, TimeStackedVolumeGeometry)
 
 def time_stacked_volume(
-    volume_geometry: VolumeVectorGeometry, num_subscans: int
+    volume_geometry: VolumeVectorGeometry, num_subscan: int
 ) -> "TimeStackedVolumeGeometry":
     """
     Function to create a TimeStackedVolumeGeometry instance.
@@ -15,7 +15,7 @@ def time_stacked_volume(
     ----------
     volume_geometry : VolumeVectorGeometry
         The base volume geometry that remains constant across frames.
-    num_subscans : int
+    num_subscan : int
         The number of subscans or frames in the dynamic sequence.
 
     Returns
@@ -23,7 +23,7 @@ def time_stacked_volume(
     TimeStackedVolumeGeometry
         An instance of TimeStackedVolumeGeometry.
     """
-    return TimeStackedVolumeGeometry(volume_geometry, num_subscans)
+    return TimeStackedVolumeGeometry(volume_geometry, num_subscan)
 
 class TimeStackedVolumeGeometry:
     """
@@ -33,21 +33,21 @@ class TimeStackedVolumeGeometry:
     ----------
     volume_geometry : Union[VolumeGeometry, VolumeVectorGeometry]
         The base volume geometry that remains constant across frames.
-    num_subscans : int
+    num_subscan : int
         The number of subscans or frames in the dynamic sequence.
     """
     
-    def __init__(self, volume_geometry: Union[VolumeGeometry, VolumeVectorGeometry], num_subscans: int):
+    def __init__(self, volume_geometry: Union[VolumeGeometry, VolumeVectorGeometry], num_subscan: int):
         if not isinstance(volume_geometry, (VolumeGeometry, VolumeVectorGeometry)):
             raise TypeError("volume_geometry must be an instance of VolumeGeometry or VolumeVectorGeometry")
-        if not isinstance(num_subscans, int) or num_subscans <= 0:
-            raise ValueError("num_subscans must be a positive integer")
+        if not isinstance(num_subscan, int) or num_subscan <= 0:
+            raise ValueError("num_subscan must be a positive integer")
         
         self._volume_geometry = volume_geometry
-        self._num_subscans = num_subscans
+        self._num_subscan = num_subscan
     
     def __repr__(self):
-        return f"TimeStackedVolumeGeometry(volume_geometry={self._volume_geometry}, num_subscans={self._num_subscans})"
+        return f"TimeStackedVolumeGeometry(volume_geometry={self._volume_geometry}, num_subscan={self._num_subscan})"
     
     def __getitem__(self, index: Union[int, slice]):
         """
@@ -56,7 +56,7 @@ class TimeStackedVolumeGeometry:
         Parameters
         ----------
         index : int or slice
-            The frame index (must be within range [0, num_subscans - 1]) or a slice object.
+            The frame index (must be within range [0, num_subscan - 1]) or a slice object.
         
         Returns
         -------
@@ -64,15 +64,16 @@ class TimeStackedVolumeGeometry:
             The volume geometry for the specified frame or a new TimeStackedVolumeGeometry instance for the sliced frames.
         """
         if isinstance(index, int):
-            if not (0 <= index < self._num_subscans):
+            if not (0 <= index < self._num_subscan):
                 raise IndexError("Frame index out of range")
-            return self._volume_geometry
-        elif isinstance(index, slice):
-            start, stop, step = index.indices(self._num_subscans)
-            num_sliced_subscans = len(range(start, stop, step))
-            return TimeStackedVolumeGeometry(self._volume_geometry, num_sliced_subscans)
-        else:
-            raise TypeError("Index must be an integer or a slice")
+            index = slice(index, index + 1)
+
+        if isinstance(index, slice):
+            start, stop, step = index.indices(self._num_subscan)
+            num_sliced_subscan = len(range(start, stop, step))
+            return TimeStackedVolumeGeometry(self._volume_geometry, num_sliced_subscan)
+
+        raise TypeError("Index must be an integer or a slice")
     
     def to_vec(self):
         """
@@ -83,15 +84,15 @@ class TimeStackedVolumeGeometry:
         list of VolumeVectorGeometry
             A list of volume vector geometries, one for each frame.
         """
-        return self._volume_geometry.to_vec * self._num_subscans
+        return self._volume_geometry.to_vec * self._num_subscan
     
     @property
     def shape(self):
-        return (*self._volume_geometry.shape, self._num_subscans)
+        return (*self._volume_geometry.shape, self._num_subscan)
     
     @property
-    def num_subscans(self):
-        return self._num_subscans
+    def num_subscan(self):
+        return self._num_subscan
     
     @property
     def volume_geometry(self):

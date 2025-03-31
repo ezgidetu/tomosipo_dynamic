@@ -1,15 +1,20 @@
 import numpy as np
 import warnings
 from contextlib import contextmanager
-from tomosipo.links.base import Link, backends
+from .dynamic_base import DynamicLink, backends
 
 
-class NumpyLink(Link):
-    """Link implementation for numpy arrays"""
+class NumpyLink(DynamicLink):
+    """DynamicLink implementation for numpy arrays"""
 
-    def __init__(self, shape, initial_value):
-        super(NumpyLink, self).__init__(shape, initial_value)
+    def __init__(self, shape, initial_value, num_partition):
+        super(NumpyLink, self).__init__(shape, initial_value, num_partition)
 
+        # Skip processing if it is a view of an existing NumpyLink
+        #if getattr(self, "_view_mode", False):
+        #    self._data = initial_value  
+        #    return
+    
         if initial_value is None:
             self._data = np.zeros(shape, dtype=np.float32)
         elif np.isscalar(initial_value):
@@ -39,7 +44,9 @@ class NumpyLink(Link):
                     f"Use `ts.link(np.ascontiguousarray(x))' to inhibit this warning. "
                 )
                 initial_value = np.ascontiguousarray(initial_value)
+
             self._data = initial_value
+
 
     ###########################################################################
     #                      "Protocol" functions / methods                     #
@@ -66,6 +73,7 @@ class NumpyLink(Link):
     ###########################################################################
     #                                Properties                               #
     ###########################################################################
+    
     @property
     def linked_data(self):
         """Returns a numpy array or GPULink object
@@ -75,7 +83,33 @@ class NumpyLink(Link):
 
         """
         return self._data
+    
+    '''
+    # compatible with geometry but not efficient
+    @property
+    def linked_data(self):
+        offset = getattr(self, "_partition_offset", 0)
+        data = self._data[..., offset]  # (1, H, W) — removes partition dim
+        
+        # Optional: if ASTRA expects 4D (1, H, W, 1), add singleton back
+        if self._num_partition == 1 and self._shape != data.shape:
+            data = np.expand_dims(data, axis=-1)
 
+        if not data.flags["C_CONTIGUOUS"]:
+            data = np.ascontiguousarray(data)
+
+        return data
+    '''
+    '''
+    @property
+    def linked_data(self):
+        offset = getattr(self, "_partition_offset", 0)
+        data = self._data[..., offset : offset + 1]  # shape: (1, H, W, 1)
+        
+        if not data.flags["C_CONTIGUOUS"]:
+            data = np.ascontiguousarray(data)
+        return data
+    ''' 
     @property
     def data(self):
         """Returns a shared numpy array with the underlying data.
@@ -119,26 +153,28 @@ class NumpyLink(Link):
     ###########################################################################
     #                            New data creation                            #
     ###########################################################################
-    def new_zeros(self, shape):
+    def new_zeros(self, shape, num_partition):
         return NumpyLink(
             shape,
             np.zeros(shape, dtype=self._data.dtype),
+            num_partition
         )
 
-    def new_full(self, shape, value):
+    def new_full(self, shape, value, num_partition):
         return NumpyLink(
             shape,
             np.full(shape, value, dtype=self._data.dtype),
+            num_partition
         )
 
-    def new_empty(self, shape):
+    def new_empty(self, shape, num_partition):
         return NumpyLink(
             shape,
             np.empty(shape, dtype=self._data.dtype),
+            num_partition
         )
 
     def clone(self):
-        return NumpyLink(self._data.shape, np.copy(self._data))
-
+        return NumpyLink(self._data.shape, np.copy(self._data), self._num_partition)
 
 backends.append(NumpyLink)

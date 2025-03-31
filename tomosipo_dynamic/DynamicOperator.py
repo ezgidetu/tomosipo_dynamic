@@ -1,5 +1,6 @@
 import numpy as np
 import tomosipo_dynamic as tsd
+import tomosipo as ts   # just for ts.data! Will be removed
 from tomosipo.Data import Data
 from tomosipo.Operator import to_astra_compatible_operator_geometry
 from tomosipo.astra import (
@@ -7,6 +8,7 @@ from tomosipo.astra import (
     direct_fp,
     direct_bp,
 )
+from typing import Union
 
 def to_astra_compatible_dynamic_operator_geometry(tsvg, sg):
     """
@@ -40,12 +42,60 @@ def to_astra_compatible_dynamic_operator_geometry(tsvg, sg):
     
     return converted_tsvg, converted_sg
    
+def make_link_view(link, view_array):
+    """
+    Create a temporary Link object from a view into an existing array/tensor.
+    Ensures it is C_CONTIGUOUS (NumPy) or contiguous (Torch) for ASTRA.
+    Returns: (view_link, fallback_copy, original_view, possibly_copied_view)
+    """
+    import numpy as np
+    import torch
 
-def dynamicoperator(time_stacked_volume_geometry, scan_geometry):
+    fallback = False
+    original_view = view_array
+
+    if isinstance(view_array, np.ndarray):
+        if not (view_array.flags["C_CONTIGUOUS"] and view_array.flags["ALIGNED"]):
+            view_array = np.ascontiguousarray(view_array)
+            fallback = True
+
+    elif isinstance(view_array, torch.Tensor):
+        if not view_array.is_contiguous():
+            view_array = view_array.contiguous()
+            fallback = True
+
+    else:
+        raise TypeError(f"Unsupported view_array type: {type(view_array)}")
+
+    # Bypass constructor to preserve shared memory
+    view_link = type(link).__new__(type(link))
+    view_link.__dict__.update(link.__dict__)
+    view_link._data = view_array
+    view_link._shape = view_array.shape
+    view_link._num_partition = 1
+
+    return view_link, fallback, original_view, view_array
+
+def reshape_if_flat(volume, target_shape): # will go utils
+    expected_size = np.prod(target_shape)
+    actual_size = volume.numel() if hasattr(volume, "numel") else volume.size
+
+    if volume.shape != target_shape:
+        if actual_size == expected_size:
+            return volume.reshape(target_shape)
+        else:
+            raise ValueError(f"Cannot reshape input of shape {volume.shape} (size {actual_size}) "
+                             f"to expected shape {target_shape} (size {expected_size})")
+    return volume
+
+def dynamicoperator(time_stacked_volume_geometry, 
+                    scan_geometry,
+                    voxel_supersampling=1,
+                    detector_supersampling=1):
     """
     Create dynamic tomographic operator as a block of tomographic operators.
     """
-    return DynamicOperator(time_stacked_volume_geometry=time_stacked_volume_geometry, scan_geometry=scan_geometry)
+    return DynamicOperator(time_stacked_volume_geometry=time_stacked_volume_geometry, scan_geometry=scan_geometry, voxel_supersampling=voxel_supersampling, detector_supersampling=detector_supersampling)
 
 def _to_link(dynamic_geometry, x):
     if isinstance(x, Data):
@@ -57,8 +107,7 @@ class DynamicOperator:
     """
     A matrix-free dynamic tomography projection operator.
     """
-
-    def __init__(self, time_stacked_volume_geometry, scan_geometry):
+    def __init__(self, time_stacked_volume_geometry, scan_geometry, voxel_supersampling=1, detector_supersampling=1):
         super(DynamicOperator, self).__init__()
         self.time_stacked_volume_geometry = time_stacked_volume_geometry
         self.scan_geometry = scan_geometry
@@ -68,10 +117,26 @@ class DynamicOperator:
         )
         self.astra_compat_tsvg = tsvg
         self.astra_compat_sg = sg
+        
+        self.voxel_supersampling=voxel_supersampling
+        self.detector_supersampling=detector_supersampling
       
-        #self.astra_projectors = self._create_astra_projectors()
+        self.astra_projectors = self._create_astra_projectors()
+        
         self.shape = self._get_operator_shape() 
         self._transpose = DynamicBackprojectionOperator(self)
+
+    def _create_astra_projectors(self):
+        astra_projectors = []
+       
+        for i in range(self.astra_compat_tsvg.num_subscan):
+            astra_projectors.append(create_astra_projector(
+                self.astra_compat_tsvg.volume_geometry,
+                self.astra_compat_sg.projection_geometries[i],
+                voxel_supersampling=self.voxel_supersampling,
+                detector_supersampling=self.detector_supersampling,
+            ))
+        return astra_projectors
 
     def _get_operator_shape(self):
         """Calculate the operator shape (volume to sinogram dimensions)."""
@@ -82,22 +147,69 @@ class DynamicOperator:
         return (num_projections, num_voxels)
 
     def _fp(self, volume, out=None):
-        tsvlink = _to_link(self.astra_compat_tsvg, volume)     
+        volume_shape = self.domain_shape
+        volume = reshape_if_flat(volume, volume_shape)
+        num_partition = self.astra_compat_tsvg.num_subscan
+        tsvlink = _to_link(self.astra_compat_tsvg, volume)
 
         if out is not None:
             slink = _to_link(self.astra_compat_sg, out)
-        else:        
-            slink = tsvlink.new_empty(self.range_shape)   
-                 
-        direct_fp(self.astra_projector, tsvlink, slink, additive=False) # Temporarily additive=False
+        else:
+            slink = tsvlink.new_empty(self.range_shape, num_partition)
         
+        for i in range(num_partition):
+            input_data = tsvlink.data[..., i]
+            input_link, _, _, _ = make_link_view(tsvlink, input_data)
+
+            output_data = slink.data[..., i]
+            output_link, fallback, orig_view, new_view = make_link_view(slink, output_data)
+
+            direct_fp(self.astra_projectors[i], input_link, output_link, additive=False) # Temporarily additive=False
+            if fallback:
+                orig_view[:] = new_view
+
+            # sanity check:
+            #for j in range(num_partition):
+            #    print(f"Output after frame {i}:", slink.data[..., j].mean())
+
+        if isinstance(volume, Data):
+            return ts.data(self.scan_geometry, slink.data) # This wont work as Data class does not support scan_geometry!
+        else:
+            return slink.data
+
+    def _bp(self, projection, out=None):
+        num_partition = self.astra_compat_tsvg.num_subscan
+        slink = _to_link(self.astra_compat_sg, projection)
+
+        if out is not None:
+            tsvlink = _to_link(self.astra_compat_vg, out)
+        else:
+            tsvlink = slink.new_empty(self.domain_shape, num_partition)
+
+        for i in range(num_partition):
+            input_data = slink.data[..., i]
+            input_link, _, _, _ = make_link_view(slink, input_data)
+
+            output_data = tsvlink.data[..., i]
+            output_link, fallback, orig_view, new_view = make_link_view(tsvlink, output_data)
+
+            direct_bp(self.astra_projectors[i], output_link, input_link, additive=False)
+
+            if fallback:
+                orig_view[...] = new_view
+
+            # Optional debug:
+            # print(f"[BP frame {i}] mean =", tsvlink.data[..., i].mean())
+
+        return tsvlink.data
+
     def __call__(self, volume):
         return self._fp(volume)
 
     def transpose(self):
         return self._transpose
 
-    def __getitem__(self, index):
+    def __getitem__(self, index: Union[int, slice]):
         if isinstance(index, int):
             return DynamicOperator(self.time_stacked_volume_geometry[index], self.scan_geometry[index])
         elif isinstance(index, slice):

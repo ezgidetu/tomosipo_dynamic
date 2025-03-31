@@ -21,6 +21,3 @@ def _is_package_available(package):
 if _is_package_available("torch"):
     from . import torch
 
-# Import cupy linking facility if cupy is available.
-if _is_package_available("cupy"):
-    from . import cupy

@@ -235,31 +235,30 @@ class ScanGeometry(object):
     
     def __getitem__(self, index: Union[int, slice]):
         """
-        Get the projection geometry for a specific frame index or a slice of frames.
+        Get the scan geometry for a specific frame index or a slice of frames.
 
         Parameters
         ----------
         index : int or slice
-            If an integer, returns the projection geometry for that frame.
-            If a slice, returns a new ScanGeometry instance with the sliced frames.
+            If an integer, returns a new ScanGeometry instance with one frame.
+            If a slice, returns a new ScanGeometry instance with sliced frames.
 
         Returns
         -------
-        Union[ProjectionGeometry, ScanGeometry]
-            The projection geometry for the specified frame or a new ScanGeometry instance.
+        ScanGeometry
         """
         if isinstance(index, int):
             if not (0 <= index < self._num_subscan):
                 raise IndexError("Frame index out of range")
-            return self._projection_geometries[index]
+            index = slice(index, index + 1)
 
-        elif isinstance(index, slice):
+        if isinstance(index, slice):
             start, stop, step = index.indices(self._num_subscan)
             num_sliced_subscan = len(range(start, stop, step))
 
-            sliced_scan = self.__class__.__new__(self.__class__)  
-            sliced_scan.__dict__.update(self.__dict__)  
-            
+            sliced_scan = self.__class__.__new__(self.__class__)
+            sliced_scan.__dict__.update(self.__dict__)
+
             sliced_scan._num_subscan = num_sliced_subscan
             sliced_scan._projection_angles = {
                 i: self._projection_angles[i] for i in range(start, stop, step)
@@ -270,11 +269,9 @@ class ScanGeometry(object):
 
             return sliced_scan
 
-        else:
-            raise TypeError("Index must be an integer or a slice")
-
+        raise TypeError("Index must be an integer or a slice")
             
-     # Getters for private members
+    # Getters
     @property
     def num_sources(self):
         return self._num_sources

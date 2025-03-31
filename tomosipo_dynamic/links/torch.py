@@ -22,18 +22,18 @@ GPU:
 True
 """
 import astra
-from tomosipo.links.base import Link, backends
+from .dynamic_base import DynamicLink, backends
 from .numpy import NumpyLink
 from contextlib import contextmanager
 import warnings
 import torch
 
 
-class TorchLink(Link):
+class TorchLink(DynamicLink):
     """Link implementation for torch arrays"""
 
-    def __init__(self, shape, initial_value):
-        super(TorchLink, self).__init__(shape, initial_value)
+    def __init__(self, shape, initial_value, num_partition):
+        super(TorchLink, self).__init__(shape, initial_value, num_partition)
 
         if not isinstance(initial_value, torch.Tensor):
             raise ValueError(
@@ -157,17 +157,17 @@ class TorchLink(Link):
     ###########################################################################
     #                            New data creation                            #
     ###########################################################################
-    def new_zeros(self, shape):
-        return TorchLink(shape, self._data.new_zeros(shape))
+    def new_zeros(self, shape, num_partition):
+        return TorchLink(shape, self._data.new_zeros(shape), num_partition)
 
-    def new_full(self, shape, value):
-        return TorchLink(shape, self._data.new_full(shape, value))
+    def new_full(self, shape, value, num_partition):
+        return TorchLink(shape, self._data.new_full(shape, value), num_partition)
 
-    def new_empty(self, shape):
-        return TorchLink(shape, self._data.new_empty(shape))
+    def new_empty(self, shape, num_partition):
+        return TorchLink(shape, self._data.new_empty(shape), num_partition)
 
     def clone(self):
-        return TorchLink(self._data.shape, self._data.clone())
+        return TorchLink(self._data.shape, self._data.clone(), self._num_partition)
 
 
 # When the torch module is mock imported by the Sphinx documentation system, do

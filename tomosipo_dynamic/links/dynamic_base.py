@@ -1,16 +1,23 @@
 from contextlib import contextmanager
 import warnings
 import tomosipo_dynamic as tsd
-from tomosipo.links.base import Link, backends
+from tomosipo.links.base import Link   #, backends
 
 ### NOT READY TO USE! 
 
-def dynamic_link(geometry, arr, num_frames=1):
-    shape = geometry_shape(geometry)
+backends = [
+    # numpy backend is imported by default;
+    # torch backend is only supported when the PyTorch package has been installed;
+    # cupy backend is only supported when the CuPy package has been installed.
+]
 
+def dynamic_link(geometry, arr):
+    shape = geometry_shape(geometry)
+    num_partition = geometry.num_subscan
+    
     for backend in backends:
         if backend.__accepts__(arr):
-            return backend(shape, arr, num_frames)
+            return backend(shape, arr, num_partition)
     raise ValueError(f"An initial_value of class {type(arr)} is not supported for dynamic linking. ")
 
 def geometry_shape(geometry):
@@ -19,10 +26,11 @@ def geometry_shape(geometry):
     if tsd.geometry.is_timestackedvolume(g):
         return g.shape
     elif tsd.geometry.is_scan(g):
-        return (g[0].det_shape[0], g[0].num_angles, g[0].det_shape[1], g.num_subscan)     
+        pg = g.projection_geometries[0]
+        return (pg.det_shape[0], pg.num_angles, pg.det_shape[1], g.num_subscan)     
     else:
         raise ValueError(
-            f"Geometry '{type(geometry)}' is not supported. Cannot determine if volume or projection geometry."
+            f"Geometry '{type(geometry)}' is not supported. Cannot determine if time_stacked_volume or scan geometry."
         )
 
 def are_compatible(link_a, link_b):
@@ -46,9 +54,8 @@ def are_compatible(link_a, link_b):
 class DynamicLink(Link):
     """Base class for dynamic (time-dependent) link types"""
 
-    def __init__(self, shape, initial_value, num_frames):
-        self._num_frames = num_frames  # Number of time frames
-        shape = (num_frames,) + shape  # Add time dimension
+    def __init__(self, shape, initial_value, num_partition):
+        self._num_partition = num_partition  
         super().__init__(shape, initial_value)
 
     ###########################################################################
@@ -68,12 +75,12 @@ class DynamicLink(Link):
     ###########################################################################
     @property
     def linked_data(self):
-        """Returns the linked multi-frame data"""
+        """Returns the linked data"""
         raise NotImplementedError()
 
     @property
     def data(self):
-        """Returns the underlying dynamic data"""
+        """Returns the underlying data"""
         raise NotImplementedError()
 
     @data.setter
@@ -89,9 +96,28 @@ class DynamicLink(Link):
         return self._shape
 
     @property
-    def num_frames(self):
-        return self._num_frames
+    def num_partition(self):
+        return self._num_partition
+    
+    ###########################################################################
+    #                            Indexing support                             #
+    ###########################################################################
+    '''
+    def __getitem__(self, index):
+        if not (0 <= index < self._num_partition):
+            raise IndexError("Index out of range")
 
+        return self._create_partition_view(index)
+
+    def _create_partition_view(self, index: int):
+        new = self.__class__.__new__(self.__class__)
+        new.__dict__.update(self.__dict__)
+        new._partition_offset = index
+        new._num_partition = 1
+        new._shape = self.shape[:-1]  
+        new._view_mode = True         
+        return new
+    '''
     ###########################################################################
     #                             Context manager                             #
     ###########################################################################
@@ -103,13 +129,13 @@ class DynamicLink(Link):
     ###########################################################################
     #                            New data creation                            #
     ###########################################################################
-    def new_zeros(self, shape):
+    def new_zeros(self, shape, num_partition):
         raise NotImplementedError()
 
-    def new_full(self, shape, value):
+    def new_full(self, shape, value, num_partition):
         raise NotImplementedError()
 
-    def new_empty(self, shape):
+    def new_empty(self, shape, num_partition):
         raise NotImplementedError()
 
     def clone(self):
