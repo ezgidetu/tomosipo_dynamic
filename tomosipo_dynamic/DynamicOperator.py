@@ -33,9 +33,9 @@ def to_astra_compatible_dynamic_operator_geometry(tsvg, sg):
     converted_sg.__dict__.update(sg.__dict__)
     
     projection_geometries = {}
-    for t in range(sg.num_subscan):
-        converted_volume, converted_projection = to_astra_compatible_operator_geometry(tsvg.volume_geometry, sg.projection_geometries[t])
-        projection_geometries[t] = converted_projection
+    for k in sg.projection_geometries:
+        converted_volume, converted_projection = to_astra_compatible_operator_geometry(tsvg.volume_geometry, sg.projection_geometries[k])
+        projection_geometries[k] = converted_projection
     
     converted_tsvg.volume_geometry = converted_volume
     converted_sg.projection_geometries = projection_geometries
@@ -129,7 +129,7 @@ class DynamicOperator:
     def _create_astra_projectors(self):
         astra_projectors = []
        
-        for i in range(self.astra_compat_tsvg.num_subscan):
+        for i in self.astra_compat_sg.projection_geometries:
             astra_projectors.append(create_astra_projector(
                 self.astra_compat_tsvg.volume_geometry,
                 self.astra_compat_sg.projection_geometries[i],
@@ -149,7 +149,7 @@ class DynamicOperator:
     def _fp(self, volume, out=None):
         volume_shape = self.domain_shape
         volume = reshape_if_flat(volume, volume_shape)
-        num_partition = self.astra_compat_tsvg.num_subscan
+        num_partition = self.astra_compat_tsvg.num_bins
         tsvlink = _to_link(self.astra_compat_tsvg, volume)
 
         if out is not None:
@@ -178,7 +178,7 @@ class DynamicOperator:
             return slink.data
 
     def _bp(self, projection, out=None):
-        num_partition = self.astra_compat_tsvg.num_subscan
+        num_partition = self.astra_compat_tsvg.num_bins
         slink = _to_link(self.astra_compat_sg, projection)
 
         if out is not None:
@@ -197,9 +197,6 @@ class DynamicOperator:
 
             if fallback:
                 orig_view[...] = new_view
-
-            # Optional debug:
-            # print(f"[BP frame {i}] mean =", tsvlink.data[..., i].mean())
 
         return tsvlink.data
 
@@ -230,12 +227,12 @@ class DynamicOperator:
     
     @property
     def domain_shape(self):
-        #return (*ts.links.geometry_shape(self.astra_compat_tsvg.volume_geometry), self.scan_geometry.num_subscan)
+        #return (*ts.links.geometry_shape(self.astra_compat_tsvg.volume_geometry), self.scan_geometry.num_bins)
         return tsd.links.geometry_shape(self.astra_compat_tsvg)
 
     @property
     def range_shape(self):
-        #return (*ts.links.geometry_shape(self.astra_compat_sg.projection_geometries[0]), self.scan_geometry.num_subscan) 
+        #return (*ts.links.geometry_shape(self.astra_compat_sg.projection_geometries[0]), self.scan_geometry.num_bins) 
         return tsd.links.geometry_shape(self.astra_compat_sg)
 
 

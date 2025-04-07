@@ -13,7 +13,7 @@ backends = [
 
 def dynamic_link(geometry, arr):
     shape = geometry_shape(geometry)
-    num_partition = geometry.num_subscan
+    num_partition = geometry.num_bins
     
     for backend in backends:
         if backend.__accepts__(arr):
@@ -26,8 +26,8 @@ def geometry_shape(geometry):
     if tsd.geometry.is_timestackedvolume(g):
         return g.shape
     elif tsd.geometry.is_scan(g):
-        pg = g.projection_geometries[0]
-        return (pg.det_shape[0], pg.num_angles, pg.det_shape[1], g.num_subscan)     
+        pg = next(iter(g.projection_geometries.values()))
+        return (pg.det_shape[0], pg.num_angles, pg.det_shape[1], g.num_bins)     
     else:
         raise ValueError(
             f"Geometry '{type(geometry)}' is not supported. Cannot determine if time_stacked_volume or scan geometry."

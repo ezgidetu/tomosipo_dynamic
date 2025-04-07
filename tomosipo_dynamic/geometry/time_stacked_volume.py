@@ -6,7 +6,7 @@ def is_timestackedvolume(g):
     return isinstance(g, TimeStackedVolumeGeometry)
 
 def time_stacked_volume(
-    volume_geometry: VolumeVectorGeometry, num_subscan: int
+    volume_geometry: VolumeVectorGeometry, num_bins: int
 ) -> "TimeStackedVolumeGeometry":
     """
     Function to create a TimeStackedVolumeGeometry instance.
@@ -14,62 +14,62 @@ def time_stacked_volume(
     Parameters
     ----------
     volume_geometry : VolumeVectorGeometry
-        The base volume geometry that remains constant across frames.
-    num_subscan : int
-        The number of subscans or frames in the dynamic sequence.
+        The base volume geometry that remains constant across bins.
+    num_bins : int
+        The number of bins in the dynamic sequence.
 
     Returns
     -------
     TimeStackedVolumeGeometry
         An instance of TimeStackedVolumeGeometry.
     """
-    return TimeStackedVolumeGeometry(volume_geometry, num_subscan)
+    return TimeStackedVolumeGeometry(volume_geometry, num_bins)
 
 class TimeStackedVolumeGeometry:
     """
-    Represents a dynamic volume geometry where each frame shares the same volume geometry.
+    Represents a dynamic volume geometry where each bin shares the same volume geometry.
 
     Parameters
     ----------
     volume_geometry : Union[VolumeGeometry, VolumeVectorGeometry]
-        The base volume geometry that remains constant across frames.
-    num_subscan : int
-        The number of subscans or frames in the dynamic sequence.
+        The base volume geometry that remains constant across bins.
+    num_bins : int
+        The number of bins in the dynamic sequence.
     """
     
-    def __init__(self, volume_geometry: Union[VolumeGeometry, VolumeVectorGeometry], num_subscan: int):
+    def __init__(self, volume_geometry: Union[VolumeGeometry, VolumeVectorGeometry], num_bins: int):
         if not isinstance(volume_geometry, (VolumeGeometry, VolumeVectorGeometry)):
             raise TypeError("volume_geometry must be an instance of VolumeGeometry or VolumeVectorGeometry")
-        if not isinstance(num_subscan, int) or num_subscan <= 0:
-            raise ValueError("num_subscan must be a positive integer")
+        if not isinstance(num_bins, int) or num_bins <= 0:
+            raise ValueError("num_bins must be a positive integer")
         
         self._volume_geometry = volume_geometry
-        self._num_subscan = num_subscan
+        self._num_bins = num_bins
     
     def __repr__(self):
-        return f"TimeStackedVolumeGeometry(volume_geometry={self._volume_geometry}, num_subscan={self._num_subscan})"
+        return f"TimeStackedVolumeGeometry(volume_geometry={self._volume_geometry}, num_bins={self._num_bins})"
     
     def __getitem__(self, index: Union[int, slice]):
         """
-        Get the volume geometry for a specific frame index or slice it by time frames.
+        Get the volume geometry for a specific bin index or slice it by time bins.
         
         Parameters
         ----------
         index : int or slice
-            The frame index (must be within range [0, num_subscan - 1]) or a slice object.
+            The bin index (must be within range [0, num_bins - 1]) or a slice object.
         
         Returns
         -------
         Union[VolumeGeometry, VolumeVectorGeometry, TimeStackedVolumeGeometry]
-            The volume geometry for the specified frame or a new TimeStackedVolumeGeometry instance for the sliced frames.
+            The volume geometry for the specified bin or a new TimeStackedVolumeGeometry instance for the sliced bins.
         """
         if isinstance(index, int):
-            if not (0 <= index < self._num_subscan):
+            if not (0 <= index < self._num_bins):
                 raise IndexError("Frame index out of range")
             index = slice(index, index + 1)
 
         if isinstance(index, slice):
-            start, stop, step = index.indices(self._num_subscan)
+            start, stop, step = index.indices(self._num_bins)
             num_sliced_subscan = len(range(start, stop, step))
             return TimeStackedVolumeGeometry(self._volume_geometry, num_sliced_subscan)
 
@@ -82,17 +82,17 @@ class TimeStackedVolumeGeometry:
         Returns
         -------
         list of VolumeVectorGeometry
-            A list of volume vector geometries, one for each frame.
+            A list of volume vector geometries, one for each bin.
         """
-        return self._volume_geometry.to_vec * self._num_subscan
+        return self._volume_geometry.to_vec * self._num_bins
     
     @property
     def shape(self):
-        return (*self._volume_geometry.shape, self._num_subscan)
+        return (*self._volume_geometry.shape, self._num_bins)
     
     @property
-    def num_subscan(self):
-        return self._num_subscan
+    def num_bins(self):
+        return self._num_bins
     
     @property
     def volume_geometry(self):

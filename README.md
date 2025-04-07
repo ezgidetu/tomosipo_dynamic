@@ -10,6 +10,6 @@ This library aims at
 
 The [tsd_algorithms](https://github.com/ezdetum/tsd_algorithms) library contains examples of reconstruction algorithms using Tomosipo_Dynamic.
 
-[motion_operator_support.py] defines an extensible [MotionOperator] class,  including an example backend based on [ImWIP](https://github.com/RendersJens/ImWIP) backend, for integrating explicit motion models.
+motion_operator_support.py defines an extensible MotionOperator class,  including an example backend based on [ImWIP](https://github.com/RendersJens/ImWIP) backend, for integrating explicit motion models.
 
 All codes are adapted versions of https://github.com/ahendriksen/tomosipo.
