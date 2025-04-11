@@ -34,14 +34,12 @@ def to_astra_compatible_dynamic_operator_geometry(tsvg, sg):
     converted_sg.__dict__.update(sg.__dict__)
     
     projection_geometries = []
-    for k in range(tsvg.num_bins):
-        converted_volume, converted_projection = to_astra_compatible_operator_geometry(tsvg[k], sg[k])
-        projection_geometries.append(astra.geom_2vec(converted_projection.to_astra())['Vectors']) # vector değil ki!
-    
+    for k in sg.projection_geometries:
+        converted_volume, converted_projection = to_astra_compatible_operator_geometry(tsvg.volume_geometry, sg.projection_geometries[k])
+        projection_geometries[k] = converted_projection
+ 
     converted_tsvg.volume_geometry = converted_volume
     converted_sg.projection_geometries = projection_geometries
-    
-    return converted_tsvg, converted_sg
    
 def make_link_view(link, view_array):
     """
