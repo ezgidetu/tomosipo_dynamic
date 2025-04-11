@@ -51,29 +51,31 @@ class TimeStackedVolumeGeometry:
     
     def __getitem__(self, index: Union[int, slice]):
         """
-        Get the volume geometry for a specific bin index or slice it by time bins.
-        
+        Retrieve volume geometry by bin index or a sliced time-stacked volume geometry by a range of bins.
+
         Parameters
         ----------
         index : int or slice
-            The bin index (must be within range [0, num_bins - 1]) or a slice object.
-        
+            The bin index (must be in [0, num_bins - 1]) or a slice object.
+
         Returns
         -------
-        Union[VolumeGeometry, VolumeVectorGeometry, TimeStackedVolumeGeometry]
-            The volume geometry for the specified bin or a new TimeStackedVolumeGeometry instance for the sliced bins.
+        Union[VolumeGeometry, TimeStackedVolumeGeometry]
+            - VolumeGeometry: if index is an int (single bin).
+            - TimeStackedVolumeGeometry: if index is a slice (multiple bins).
         """
         if isinstance(index, int):
             if not (0 <= index < self._num_bins):
-                raise IndexError("Frame index out of range")
-            index = slice(index, index + 1)
+                raise IndexError("Bin index out of range")
+            return self._volume_geometry  # Same volume for each bin
 
-        if isinstance(index, slice):
+        elif isinstance(index, slice):
             start, stop, step = index.indices(self._num_bins)
-            num_sliced_subscan = len(range(start, stop, step))
-            return TimeStackedVolumeGeometry(self._volume_geometry, num_sliced_subscan)
+            num_sliced_bins = len(range(start, stop, step))
+            return TimeStackedVolumeGeometry(self._volume_geometry, num_sliced_bins)
 
-        raise TypeError("Index must be an integer or a slice")
+        raise TypeError("Index must be an integer or a slice.")
+
     
     def to_vec(self):
         """

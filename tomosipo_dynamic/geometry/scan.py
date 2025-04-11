@@ -1,36 +1,17 @@
+import astra
 import tomosipo as ts
 import numpy as np
-from typing import Union, Callable, Optional, Dict
+import warnings
+from typing import Union, Callable, Optional, Dict, List
 
 def is_scan(g):
     return isinstance(g, ScanGeometry)
-
-'''
-def cone(
-    *,
-    angles: Union[int, ToScalars] = 1,
-
-      angles:
-        If integral value: the number of angles in the cone-beam
-        geometry. This describes a full arc (2 pi radians) with
-        uniform placement and without the start and end point
-        overlapping.
-
-    shape: ToShape2D = (1, 1),
-    size: ToSize2D = None,
-    cone_angle: float = None,
-    src_orig_dist: float = None,
-    src_det_dist: float = None,
-):
-''' 
-import numpy as np
-from typing import Callable, Optional, Dict, Union, List
 
 def scan(
     *,
     sources_angles: Union[float, List[float]] = 0.0,
     is_rotational: bool = True,
-    num_time_intervals: int = 360,
+    num_time_intervals: int = 180,
     angular_increment: Optional[float] = None,
     custom_angle_generator: Optional[Callable] = None,
     pg_type: str = 'parallel',
@@ -79,16 +60,25 @@ def scan(
         If input types are incompatible.
     """
     if not (
-        isinstance(sources_angles, (int, float)) or
-        (isinstance(sources_angles, list) and all(isinstance(item, (int, float)) for item in sources_angles))
-    ):
-        raise TypeError("sources_angles must be a float or a list of floats.")
+            isinstance(sources_angles, (int, float)) or
+            (isinstance(sources_angles, list) and all(isinstance(item, (int, float)) for item in sources_angles))
+        ):
+            raise TypeError("sources_angles must be a float or a list of floats.")
+
+    if isinstance(sources_angles, (int, float)):
+        sources_angles = [sources_angles]
 
     if angular_increment is not None and custom_angle_generator is not None:
         raise ValueError("Specify either angular_increment or custom_angle_generator, not both.")
 
-    if custom_angle_generator is None and angular_increment is None:
-        angular_increment = np.pi / 180  
+    if custom_angle_generator is None:
+        if is_rotational:
+            if angular_increment is None:
+                angular_increment = np.pi / 180
+        else:
+            if angular_increment is not None and angular_increment != 0:
+                warnings.warn("angular_increment is set manually but is_rotational is False. Overriding it to 0.")
+            angular_increment = 0.0
 
     return ScanGeometry(
         sources_angles=sources_angles,
@@ -108,7 +98,7 @@ class ScanGeometry(object):
         self,
         sources_angles=0.0,
         is_rotational=True,
-        num_time_intervals=360,
+        num_time_intervals=180,
         angular_increment=None,
         custom_angle_generator=None,
         pg_type='parallel',
@@ -151,10 +141,13 @@ class ScanGeometry(object):
         self._custom_angle_generator = custom_angle_generator
         self._pg_type = pg_type
         self._pg_params = pg_params or {}
-        self._bin_size = int(np.floor((2 * np.pi) / self._angular_increment))
-        self._num_bins = None
+
+        # Default binning strategy: one bin corresponds to a full coverage of the angular range.
+        self._bin_size = self._num_sources if self._angular_increment == 0 else int((np.pi // self._angular_increment) + (np.pi % self._angular_increment != 0))
+        self._num_bins = (self._num_time_intervals + self._bin_size - 1) // self._bin_size # TODO: This assumes the sources are fired simultaneously! What about non-rotational systems?
+
         self._projection_angles = self._generate_projection_angles()
-        self._projection_geometries = self._generate_projection_geometries(self._bin_size)
+        self._projection_geometries = self._generate_projection_geometries()
        
     def _generate_projection_angles(self): 
         """
@@ -194,45 +187,30 @@ class ScanGeometry(object):
 
         return projection_angles
 
-    def _generate_projection_geometries(self, bin_size):
+    def _generate_projection_geometries(self):
         """
-        Generate projection geometries for each bin covering a group of bin_size consecutive time intervals.
-
-        The bin index for a given time interval is computed as:
-            bin_index = i // bin_size
-        where i is the index of the time interval (in the dictionary's natural order).
-
-        Parameters
-        ----------
-        bin_size : int
-            The number of time intervals (or projections) to group together in each bin.
+        Generate projection geometries as Astra vectors for each time frame.
+        Source is ignored.
 
         Returns
         -------
-        dict
-            Dictionary of projection geometries for each bin, keyed by bin index.
+        list
+            List of Astra projection geometry vectors for each time interval.
         """
-        projection_geometries = {}
-        merged_bins = {}
+        projection_geometries = []
 
-        # Iterate in the insertion order of _projection_angles.
-        for i, (time_interval, angle_list) in enumerate(self._projection_angles.items()):
-            bin_idx = i // bin_size
-            for angle, source in angle_list:
-                merged_bins.setdefault(bin_idx, []).append(angle)
+        for angle_list in self._projection_angles.values():
+            merged_angles = [angle for angle, _ in angle_list]  # Ignore 'source' 
 
-        # Create a projection geometry for each bin.
-        for bin_idx, angles in merged_bins.items():
-            angles_array = np.array(angles)
             if self._pg_type == 'parallel':
                 geometry = ts.parallel(
-                    angles=angles_array,
+                    angles=merged_angles,
                     shape=self._pg_params.get('shape', 1),
                     size=self._pg_params.get('size', None)
                 )
             elif self._pg_type == 'cone':
                 geometry = ts.cone(
-                    angles=angles_array,
+                    angles=merged_angles,
                     shape=self._pg_params.get('shape', (1, 1)),
                     size=self._pg_params.get('size', None),
                     cone_angle=self._pg_params.get('cone_angle', None),
@@ -241,12 +219,13 @@ class ScanGeometry(object):
                 )
             else:
                 raise ValueError("Invalid geometry type. Choose 'parallel' or 'cone'.")
-            projection_geometries[f'bin_{bin_idx}'] = geometry
 
-        return projection_geometries
+            projection_geometries.append(astra.geom_2vec(geometry.to_astra())['Vectors'])
+
+        return np.vstack(projection_geometries)
 
 
-    def bin(self, bin_size):
+    def rebin(self, bin_size):
         """
         Bin the projection angles using the given bin size, where bin_size is the number of 
         consecutive time intervals per bin.
@@ -261,10 +240,9 @@ class ScanGeometry(object):
         Updates self._bin_size and self._projection_geometries.
         """
         self._bin_size = bin_size
-        self._projection_geometries = self._generate_projection_geometries(bin_size) 
-        self._num_bins = len(self._projection_geometries)
+        self._num_bins = (self.num_time_intervals + bin_size - 1) // bin_size
 
-    def unbin(self): # TODO: should I keep full-view pg instead of re-calling _generate_projection_geometries()?
+    def unbin(self): # TODO: should this return to the initial state or a state where there is only one bin?
         """
         Revert the projection geometries to a full-view configuration.
 
@@ -272,10 +250,8 @@ class ScanGeometry(object):
         ------------
         Updates self._bin_size and self._projection_geometries.
         """
-        full_bin_size = (2 * np.pi) / self._angular_increment 
-        self._bin_size = full_bin_size
-        self._projection_geometries = self._generate_projection_geometries(full_bin_size)
-        self._num_bins = len(self._projection_geometries) 
+        self._bin_size = self.num_time_intervals
+        self._num_bins = 1
 
     def __repr__(self):
         """
@@ -286,10 +262,6 @@ class ScanGeometry(object):
         str
             String representation of the ScanGeometry object.
         """
-        projections_repr = ",\n".join(
-            f"    {key}: {repr(geometry)}"
-            for key, geometry in self._projection_geometries.items()
-        )
         return (
             f"ScanGeometry(\n"
             f"  num_sources={self._num_sources},\n"
@@ -303,7 +275,6 @@ class ScanGeometry(object):
             f"  bin_size={self._bin_size},\n"
             f"  num_bins={self._num_bins},\n"
             f"  projection_angles={self._projection_angles},\n"
-            f"  projection_geometries={{\n{projections_repr}\n  }}\n"
             f")"
     )
 
@@ -346,53 +317,45 @@ class ScanGeometry(object):
 
     def __getitem__(self, index: Union[int, slice]):
         """
-        Get a ScanGeometry object corresponding to a specific bin or a slice of bins.
+        Retrieve projection geometry by bin index or a sliced scan geometry by a range of bins.
 
         Parameters
         ----------
         index : int or slice
-            If an integer, returns a new ScanGeometry instance representing that bin.
-            If a slice, returns a new ScanGeometry instance with the selected bins.
+            Index or range of bins.
 
         Returns
         -------
-        ScanGeometry
-            A new ScanGeometry instance with projection geometries (and, if available,
-            projection angles) corresponding to the selected bins.
+        Union[ts.ProjectionGeometry, ScanGeometry]
+            - If int: a ProjectionGeometry object for that bin.
+            - If slice: a new ScanGeometry object containing only the selected bins.
         """
-        # If index is an integer, convert it to a slice for uniform handling.
         if isinstance(index, int):
-            index = slice(index, index + 1)
+            start = index * self._bin_size
+            end = start + self._bin_size
+
+            # TODO: burada kaldım!
+            return ts.from_astra(self._projection_geometries[start:end])
         
-        if isinstance(index, slice):
-            # Retrieve the bin keys in the natural (insertion) order.
-            bin_keys = list(self._projection_geometries.keys())
-            sliced_keys = bin_keys[index]
-            
-            # Create a new instance without calling __init__.
+
+        elif isinstance(index, slice):
+            start, stop, step = index.indices(self._num_bins)
+
+            geom_start = start * self._bin_size
+            geom_end = stop * self._bin_size
+            selected_geoms = self._projection_geometries[geom_start:geom_end:self._bin_size if step == 1 else step * self._bin_size]
+
             sliced_scan = self.__class__.__new__(self.__class__)
-            # Copy all attributes from the current instance.
             sliced_scan.__dict__.update(self.__dict__)
-            
-            # Update _projection_geometries to include only the selected bins.
-            sliced_scan._projection_geometries = {
-                key: self._projection_geometries[key] for key in sliced_keys
-            }
-            
-            # TODO: test this -->
-            if hasattr(self, "_projection_angles"):
-                sliced_scan._projection_angles = {
-                    key: self._projection_angles[key] for key in sliced_keys
-                    if key in self._projection_angles
-                }
-            
-            sliced_scan._num_bins = len(sliced_keys)
-            
+
+            sliced_scan._projection_geometries = self._projection_geometries[geom_start:geom_end]
+            sliced_scan._num_bins = stop - start
+            sliced_scan._num_time_intervals = len(sliced_scan._projection_geometries)
+
             return sliced_scan
 
-        raise TypeError("Index must be an integer or a slice")
-
-            
+        raise TypeError("Index must be an integer or a slice.")
+ 
     # Getters
     @property
     def sources_angles(self) -> Union[float, List[float]]:

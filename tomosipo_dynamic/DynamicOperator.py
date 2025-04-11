@@ -1,3 +1,4 @@
+import astra
 import numpy as np
 import tomosipo_dynamic as tsd
 import tomosipo as ts   # just for ts.data! Will be removed
@@ -32,10 +33,10 @@ def to_astra_compatible_dynamic_operator_geometry(tsvg, sg):
     converted_sg = sg.__class__.__new__(sg.__class__)
     converted_sg.__dict__.update(sg.__dict__)
     
-    projection_geometries = {}
-    for k in sg.projection_geometries:
-        converted_volume, converted_projection = to_astra_compatible_operator_geometry(tsvg.volume_geometry, sg.projection_geometries[k])
-        projection_geometries[k] = converted_projection
+    projection_geometries = []
+    for k in range(tsvg.num_bins):
+        converted_volume, converted_projection = to_astra_compatible_operator_geometry(tsvg[k], sg[k])
+        projection_geometries.append(astra.geom_2vec(converted_projection.to_astra())['Vectors']) # vector değil ki!
     
     converted_tsvg.volume_geometry = converted_volume
     converted_sg.projection_geometries = projection_geometries
@@ -149,54 +150,56 @@ class DynamicOperator:
     def _fp(self, volume, out=None):
         volume_shape = self.domain_shape
         volume = reshape_if_flat(volume, volume_shape)
-        num_partition = self.astra_compat_tsvg.num_bins
+        num_tsvg_partition = self.astra_compat_tsvg.num_bins
+        num_sg_partition = self.astra_compat_sg.num_bins
         tsvlink = _to_link(self.astra_compat_tsvg, volume)
 
         if out is not None:
             slink = _to_link(self.astra_compat_sg, out)
         else:
-            slink = tsvlink.new_empty(self.range_shape, num_partition)
+            slink = tsvlink.new_empty(self.range_shape, num_sg_partition)
         
-        for i in range(num_partition):
+        for i in range(num_tsvg_partition):
             input_data = tsvlink.data[..., i]
             input_link, _, _, _ = make_link_view(tsvlink, input_data)
+            for j in range(num_sg_partition):
+                output_data = slink.data[..., j]
+                output_link, fallback, orig_view, new_view = make_link_view(slink, output_data)
 
-            output_data = slink.data[..., i]
-            output_link, fallback, orig_view, new_view = make_link_view(slink, output_data)
+                direct_fp(self.astra_projectors[j], input_link, output_link, additive=False) 
+                if fallback:
+                    orig_view[:] = new_view
 
-            direct_fp(self.astra_projectors[i], input_link, output_link, additive=False) # Temporarily additive=False
-            if fallback:
-                orig_view[:] = new_view
-
-            # sanity check:
-            #for j in range(num_partition):
-            #    print(f"Output after frame {i}:", slink.data[..., j].mean())
-
+                # sanity check:
+                #for j in range(num_partition):
+                #    print(f"Output after frame {i}:", slink.data[..., j].mean())
+        
         if isinstance(volume, Data):
             return ts.data(self.scan_geometry, slink.data) # This wont work as Data class does not support scan_geometry!
         else:
             return slink.data
 
     def _bp(self, projection, out=None):
-        num_partition = self.astra_compat_tsvg.num_bins
+        num_tsvg_partition = self.astra_compat_tsvg.num_bins
+        num_sg_partition = self.astra_compat_sg.num_bins
         slink = _to_link(self.astra_compat_sg, projection)
 
         if out is not None:
             tsvlink = _to_link(self.astra_compat_vg, out)
         else:
-            tsvlink = slink.new_empty(self.domain_shape, num_partition)
+            tsvlink = slink.new_empty(self.domain_shape, num_tsvg_partition)
 
-        for i in range(num_partition):
+        for i in range(num_sg_partition):
             input_data = slink.data[..., i]
             input_link, _, _, _ = make_link_view(slink, input_data)
+            for j in range(num_tsvg_partition):
+                output_data = tsvlink.data[..., j]
+                output_link, fallback, orig_view, new_view = make_link_view(tsvlink, output_data)
 
-            output_data = tsvlink.data[..., i]
-            output_link, fallback, orig_view, new_view = make_link_view(tsvlink, output_data)
+                direct_bp(self.astra_projectors[i], output_link, input_link, additive=False)
 
-            direct_bp(self.astra_projectors[i], output_link, input_link, additive=False)
-
-            if fallback:
-                orig_view[...] = new_view
+                if fallback:
+                    orig_view[...] = new_view
 
         return tsvlink.data
 
@@ -208,7 +211,7 @@ class DynamicOperator:
 
     def __getitem__(self, index: Union[int, slice]):
         if isinstance(index, int):
-            return DynamicOperator(self.time_stacked_volume_geometry[index], self.scan_geometry[index])
+            return ts.Operator(self.time_stacked_volume_geometry[index], self.scan_geometry[index])
         elif isinstance(index, slice):
             return DynamicOperator(self.time_stacked_volume_geometry[index], self.scan_geometry[index])
         else:
