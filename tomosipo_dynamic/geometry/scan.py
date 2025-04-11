@@ -189,13 +189,12 @@ class ScanGeometry(object):
 
     def _generate_projection_geometries(self):
         """
-        Generate projection geometries as Astra vectors for each time frame.
-        Source is ignored.
+        Generate projection geometries for each time frame in a source-agnostic manner.
 
         Returns
         -------
         list
-            List of Astra projection geometry vectors for each time interval.
+            List of Astra projection geometry dictionaries for each time interval.
         """
         projection_geometries = []
 
@@ -220,9 +219,9 @@ class ScanGeometry(object):
             else:
                 raise ValueError("Invalid geometry type. Choose 'parallel' or 'cone'.")
 
-            projection_geometries.append(astra.geom_2vec(geometry.to_astra())['Vectors'])
+            projection_geometries.append(geometry.to_astra()) #(astra.geom_2vec(geometry.to_astra())['Vectors'])
 
-        return np.vstack(projection_geometries)
+        return projection_geometries #np.vstack(projection_geometries)
 
 
     def rebin(self, bin_size):
@@ -317,7 +316,7 @@ class ScanGeometry(object):
 
     def __getitem__(self, index: Union[int, slice]):
         """
-        Retrieve projection geometry by bin index or a sliced scan geometry by a range of bins.
+        Create and return projection geometry for bin index or a sliced scan geometry by a range of bins.
 
         Parameters
         ----------
@@ -332,11 +331,30 @@ class ScanGeometry(object):
         """
         if isinstance(index, int):
             start = index * self._bin_size
-            end = start + self._bin_size
+            end = min(start + self._bin_size, self._num_time_intervals)
 
-            # TODO: burada kaldım!
-            return ts.from_astra(self._projection_geometries[start:end])
-        
+            all_angles = np.concatenate([
+                pg["ProjectionAngles"] for pg in self._projection_geometries[start:end]
+            ])
+
+            # Create a new tomosipo ProjectionGeometry for this bin
+            if self._pg_type == 'parallel':
+                return ts.parallel(
+                    angles=all_angles,
+                    shape=self._pg_params.get('shape', 1),
+                    size=self._pg_params.get('size', None)
+                )
+            elif self._pg_type == 'cone':
+                return ts.cone(
+                    angles=all_angles,
+                    shape=self._pg_params.get('shape', (1, 1)),
+                    size=self._pg_params.get('size', None),
+                    cone_angle=self._pg_params.get('cone_angle', None),
+                    src_orig_dist=self._pg_params.get('src_orig_dist', None),
+                    src_det_dist=self._pg_params.get('src_det_dist', None)
+                )
+            else:
+                raise ValueError("Invalid geometry type. Choose 'parallel' or 'cone'.")
 
         elif isinstance(index, slice):
             start, stop, step = index.indices(self._num_bins)

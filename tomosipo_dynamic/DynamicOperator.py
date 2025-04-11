@@ -150,58 +150,63 @@ class DynamicOperator:
     def _fp(self, volume, out=None):
         volume_shape = self.domain_shape
         volume = reshape_if_flat(volume, volume_shape)
-        num_tsvg_partition = self.astra_compat_tsvg.num_bins
-        num_sg_partition = self.astra_compat_sg.num_bins
+        num_partition = self.astra_compat_tsvg.num_bins
         tsvlink = _to_link(self.astra_compat_tsvg, volume)
 
         if out is not None:
+             slink = _to_link(self.astra_compat_sg, out)
+        
+        
+        if out is not None:
             slink = _to_link(self.astra_compat_sg, out)
         else:
-            slink = tsvlink.new_empty(self.range_shape, num_sg_partition)
+             slink = tsvlink.new_empty(self.range_shape, num_partition)
         
-        for i in range(num_tsvg_partition):
-            input_data = tsvlink.data[..., i]
-            input_link, _, _, _ = make_link_view(tsvlink, input_data)
-            for j in range(num_sg_partition):
-                output_data = slink.data[..., j]
-                output_link, fallback, orig_view, new_view = make_link_view(slink, output_data)
-
-                direct_fp(self.astra_projectors[j], input_link, output_link, additive=False) 
-                if fallback:
-                    orig_view[:] = new_view
-
-                # sanity check:
-                #for j in range(num_partition):
-                #    print(f"Output after frame {i}:", slink.data[..., j].mean())
-        
+        for i in range(num_partition):
+             input_data = tsvlink.data[..., i]
+             input_link, _, _, _ = make_link_view(tsvlink, input_data)
+ 
+             output_data = slink.data[..., i]
+             output_link, fallback, orig_view, new_view = make_link_view(slink, output_data)
+ 
+             direct_fp(self.astra_projectors[i], input_link, output_link, additive=False) # Temporarily additive=False
+             if fallback:
+                 orig_view[:] = new_view
+ 
+             # sanity check:
+             #for j in range(num_partition):
+             #    print(f"Output after frame {i}:", slink.data[..., j].mean())
+ 
         if isinstance(volume, Data):
             return ts.data(self.scan_geometry, slink.data) # This wont work as Data class does not support scan_geometry!
         else:
             return slink.data
 
     def _bp(self, projection, out=None):
-        num_tsvg_partition = self.astra_compat_tsvg.num_bins
-        num_sg_partition = self.astra_compat_sg.num_bins
-        slink = _to_link(self.astra_compat_sg, projection)
-
-        if out is not None:
-            tsvlink = _to_link(self.astra_compat_vg, out)
-        else:
-            tsvlink = slink.new_empty(self.domain_shape, num_tsvg_partition)
-
-        for i in range(num_sg_partition):
-            input_data = slink.data[..., i]
-            input_link, _, _, _ = make_link_view(slink, input_data)
-            for j in range(num_tsvg_partition):
-                output_data = tsvlink.data[..., j]
-                output_link, fallback, orig_view, new_view = make_link_view(tsvlink, output_data)
-
-                direct_bp(self.astra_projectors[i], output_link, input_link, additive=False)
-
-                if fallback:
-                    orig_view[...] = new_view
-
-        return tsvlink.data
+         num_partition = self.astra_compat_tsvg.num_bins
+         slink = _to_link(self.astra_compat_sg, projection)
+ 
+         if out is not None:
+             tsvlink = _to_link(self.astra_compat_vg, out)
+         else:
+             tsvlink = slink.new_empty(self.domain_shape, num_partition)
+ 
+         for i in range(num_partition):
+             input_data = slink.data[..., i]
+             input_link, _, _, _ = make_link_view(slink, input_data)
+ 
+             output_data = tsvlink.data[..., i]
+             output_link, fallback, orig_view, new_view = make_link_view(tsvlink, output_data)
+ 
+             direct_bp(self.astra_projectors[i], output_link, input_link, additive=False)
+ 
+             if fallback:
+                 orig_view[...] = new_view
+ 
+             # debug:
+             # print(f"[BP frame {i}] mean =", tsvlink.data[..., i].mean())
+ 
+         return tsvlink.data
 
     def __call__(self, volume):
         return self._fp(volume)
