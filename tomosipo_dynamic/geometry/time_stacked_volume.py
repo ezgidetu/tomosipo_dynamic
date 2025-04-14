@@ -88,9 +88,11 @@ class TimeStackedVolumeGeometry:
         """
         return self._volume_geometry.to_vec * self._num_bins
     
+    '''
     @property
     def shape(self):
         return (*self._volume_geometry.shape, self._num_bins)
+    '''
     
     @property
     def num_bins(self):

@@ -4,6 +4,8 @@ import numpy as np
 import warnings
 from typing import Union, Callable, Optional, Dict, List
 
+ANGULAR_RANGE = np.pi
+
 def is_scan(g):
     return isinstance(g, ScanGeometry)
 
@@ -74,7 +76,7 @@ def scan(
     if custom_angle_generator is None:
         if is_rotational:
             if angular_increment is None:
-                angular_increment = np.pi / 180
+                angular_increment = ANGULAR_RANGE / 180
         else:
             if angular_increment is not None and angular_increment != 0:
                 warnings.warn("angular_increment is set manually but is_rotational is False. Overriding it to 0.")
@@ -142,9 +144,10 @@ class ScanGeometry(object):
         self._pg_type = pg_type
         self._pg_params = pg_params or {}
 
-        # Default binning strategy: one bin corresponds to a full coverage of the angular range.
-        self._bin_size = self._num_sources if self._angular_increment == 0 else int((np.pi // self._angular_increment) + (np.pi % self._angular_increment != 0))
-        self._num_bins = (self._num_time_intervals + self._bin_size - 1) // self._bin_size # TODO: This assumes the sources are fired simultaneously! What about non-rotational systems?
+        # Default binning strategy: one bin corresponds to a full coverage of the angular range of ANGULAR_RANGE.
+        self._bin_size = self._num_sources if self._angular_increment == 0 else int(np.ceil(ANGULAR_RANGE / self._angular_increment))
+        total_sweep = (self._num_time_intervals - 1) * self._angular_increment
+        self._num_bins = int(total_sweep // ANGULAR_RANGE) + int(total_sweep % ANGULAR_RANGE != 0) # TODO: This assumes the sources are fired simultaneously! What about non-rotational systems?
 
         self._projection_angles = self._generate_projection_angles()
         self._projection_geometries = self._generate_projection_geometries()
@@ -176,11 +179,11 @@ class ScanGeometry(object):
                 projection_angles[t] = angles_t
 
         else:
-            angular_inc = self._angular_increment or (np.pi / 180)  
+            angular_inc = self._angular_increment or (ANGULAR_RANGE / 180)  
 
             for t in range(self._num_time_intervals):
                 angles_t = [
-                    (base_angle + t * angular_inc, s_idx)
+                    ((base_angle + t * angular_inc) % ANGULAR_RANGE, s_idx)
                     for s_idx, base_angle in enumerate(self._sources_angles)
                 ]
                 projection_angles[t] = angles_t
@@ -196,7 +199,7 @@ class ScanGeometry(object):
         list
             List of Astra projection geometries with respect to bins.
         """
-        projection_geometries = []
+        projection_geometries = {}
 
         for i in range(self._num_bins):
             start = i * self._bin_size
@@ -226,7 +229,7 @@ class ScanGeometry(object):
             else:
                 raise ValueError("Invalid geometry type. Choose 'parallel' or 'cone'.")
 
-            projection_geometries.append(geometry) #(astra.geom_2vec(geometry.to_astra())['Vectors'])
+            projection_geometries[i] = geometry #(astra.geom_2vec(geometry.to_astra())['Vectors'])
 
         return projection_geometries #np.vstack(projection_geometries)
 
@@ -339,8 +342,10 @@ class ScanGeometry(object):
             - If slice: a new ScanGeometry object containing only the selected bins.
         """
         if isinstance(index, int):
+            if index not in self._projection_geometries:
+                raise IndexError(f"Projection geometry for index {index} not found.")
             return self._projection_geometries[index]
-        elif isinstance(index, slice):
+        elif isinstance(index, slice): # TODO: Slicing is not working correctly!
             start, stop, step = index.indices(self._num_bins)
 
             geom_start = start * self._bin_size
@@ -420,16 +425,15 @@ class ScanGeometry(object):
         return self._projection_angles.copy()
 
     @property
-    def projection_geometries(self) -> Dict:
+    def projection_geometries(self) -> dict:
         """Return a copy of the projection geometries dictionary."""
         return self._projection_geometries.copy()
 
-    
     @projection_geometries.setter
-    def projection_geometries(self, value: Dict):
+    def projection_geometries(self, value):
         """
         Set the projection geometries, ensuring that the value is a dictionary.
-        
+
         Raises
         ------
         TypeError
@@ -438,5 +442,7 @@ class ScanGeometry(object):
         if not isinstance(value, dict):
             raise TypeError("projection_geometries must be a dictionary of projection geometries.")
         self._projection_geometries = value
+
+
     
 

@@ -33,13 +33,14 @@ def to_astra_compatible_dynamic_operator_geometry(tsvg, sg):
     converted_sg = sg.__class__.__new__(sg.__class__)
     converted_sg.__dict__.update(sg.__dict__)
     
-    projection_geometries = []
-    for k in sg.projection_geometries:
-        converted_volume, converted_projection = to_astra_compatible_operator_geometry(tsvg.volume_geometry, sg.projection_geometries[k])
-        projection_geometries[k] = converted_projection
- 
+    projection_geometries = {}
+    for i, pg in sg.projection_geometries.items():
+        converted_volume, converted_projection = to_astra_compatible_operator_geometry(tsvg.volume_geometry, pg)
+        projection_geometries[i] = converted_projection
+
     converted_tsvg.volume_geometry = converted_volume
     converted_sg.projection_geometries = projection_geometries
+    return converted_tsvg, converted_sg
    
 def make_link_view(link, view_array):
     """
@@ -75,17 +76,17 @@ def make_link_view(link, view_array):
 
     return view_link, fallback, original_view, view_array
 
-def reshape_if_flat(volume, target_shape): # will go utils
+def reshape_if_flat(data, target_shape): # TODO: will go utils
     expected_size = np.prod(target_shape)
-    actual_size = volume.numel() if hasattr(volume, "numel") else volume.size
+    actual_size = data.numel() if hasattr(data, "numel") else data.size
 
-    if volume.shape != target_shape:
+    if data.shape != target_shape:
         if actual_size == expected_size:
-            return volume.reshape(target_shape)
+            return data.reshape(target_shape)
         else:
-            raise ValueError(f"Cannot reshape input of shape {volume.shape} (size {actual_size}) "
+            raise ValueError(f"Cannot reshape input of shape {data.shape} (size {actual_size}) "
                              f"to expected shape {target_shape} (size {expected_size})")
-    return volume
+    return data
 
 def dynamicoperator(time_stacked_volume_geometry, 
                     scan_geometry,
@@ -122,21 +123,21 @@ class DynamicOperator:
       
         self.astra_projectors = self._create_astra_projectors()
         
-        self.shape = self._get_operator_shape() 
+        #self.shape = self._get_operator_shape() 
         self._transpose = DynamicBackprojectionOperator(self)
 
     def _create_astra_projectors(self):
-        astra_projectors = []
+        astra_projectors = {}
        
-        for i in self.astra_compat_sg.projection_geometries:
-            astra_projectors.append(create_astra_projector(
-                self.astra_compat_tsvg.volume_geometry,
-                self.astra_compat_sg.projection_geometries[i],
+        for i, pg in self.astra_compat_sg.projection_geometries.items():
+            astra_projectors[i] = create_astra_projector(
+                self.astra_compat_tsvg.volume_geometry, pg,
                 voxel_supersampling=self.voxel_supersampling,
                 detector_supersampling=self.detector_supersampling,
-            ))
+            )
         return astra_projectors
 
+    '''
     def _get_operator_shape(self):
         """Calculate the operator shape (volume to sinogram dimensions)."""
         num_voxels = np.prod(self.time_stacked_volume_geometry.shape) 
@@ -144,7 +145,7 @@ class DynamicOperator:
             (np.prod(pg.det_shape) * pg.num_angles) for pg in self.scan_geometry.projection_geometries.values()
         )
         return (num_projections, num_voxels)
-
+    '''
     def _fp(self, volume, out=None):
         volume_shape = self.domain_shape
         volume = reshape_if_flat(volume, volume_shape)
@@ -153,7 +154,6 @@ class DynamicOperator:
 
         if out is not None:
              slink = _to_link(self.astra_compat_sg, out)
-        
         
         if out is not None:
             slink = _to_link(self.astra_compat_sg, out)
@@ -181,30 +181,32 @@ class DynamicOperator:
             return slink.data
 
     def _bp(self, projection, out=None):
-         num_partition = self.astra_compat_tsvg.num_bins
-         slink = _to_link(self.astra_compat_sg, projection)
+        projection_shape = self.range_shape
+        projection = reshape_if_flat(projection, projection_shape)         
+        num_partition = self.astra_compat_tsvg.num_bins
+        slink = _to_link(self.astra_compat_sg, projection)
  
-         if out is not None:
-             tsvlink = _to_link(self.astra_compat_vg, out)
-         else:
-             tsvlink = slink.new_empty(self.domain_shape, num_partition)
+        if out is not None:
+            tsvlink = _to_link(self.astra_compat_vg, out)
+        else:
+            tsvlink = slink.new_empty(self.domain_shape, num_partition)
  
-         for i in range(num_partition):
-             input_data = slink.data[..., i]
-             input_link, _, _, _ = make_link_view(slink, input_data)
+        for i in range(num_partition):
+            input_data = slink.data[..., i]
+            input_link, _, _, _ = make_link_view(slink, input_data)
  
-             output_data = tsvlink.data[..., i]
-             output_link, fallback, orig_view, new_view = make_link_view(tsvlink, output_data)
+            output_data = tsvlink.data[..., i]
+            output_link, fallback, orig_view, new_view = make_link_view(tsvlink, output_data)
  
-             direct_bp(self.astra_projectors[i], output_link, input_link, additive=False)
+            direct_bp(self.astra_projectors[i], output_link, input_link, additive=False)
  
-             if fallback:
-                 orig_view[...] = new_view
+            if fallback:
+                orig_view[...] = new_view
  
              # debug:
              # print(f"[BP frame {i}] mean =", tsvlink.data[..., i].mean())
  
-         return tsvlink.data
+        return tsvlink.data
 
     def __call__(self, volume):
         return self._fp(volume)
@@ -241,7 +243,12 @@ class DynamicOperator:
         #return (*ts.links.geometry_shape(self.astra_compat_sg.projection_geometries[0]), self.scan_geometry.num_bins) 
         return tsd.links.geometry_shape(self.astra_compat_sg)
 
-
+    @property
+    def num_bins(self):
+        if self.time_stacked_volume_geometry.num_bins != self.scan_geometry.num_bins:
+            raise ValueError("Volume geometry num_bins does not match scan geometry num_bins.")
+        return self.time_stacked_volume_geometry.num_bins
+    
 class DynamicBackprojectionOperator:
     """
     Adjoint operator (backprojection) for dynamic tomography.
@@ -250,7 +257,7 @@ class DynamicBackprojectionOperator:
     def __init__(self, parent):
         super(DynamicBackprojectionOperator, self).__init__()
         self.parent = parent
-        self.shape = (parent.shape[1], parent.shape[0])
+        #self.shape = (parent.shape[1], parent.shape[0])
 
     def __call__(self, projection):
         return self.parent._bp(projection)
@@ -277,3 +284,7 @@ class DynamicBackprojectionOperator:
     @property
     def range_shape(self):
         return self.parent.domain_shape
+    
+    @property
+    def num_bins(self):
+        return self.parent.num_bins

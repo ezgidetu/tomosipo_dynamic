@@ -3,7 +3,7 @@
 """
 import tomosipo as ts
 import warnings
-from tomosipo_dynamic.DynamicOperator import BackprojectionOperator
+from tomosipo_dynamic.DynamicOperator import DynamicBackprojectionOperator
 
 try:
     import torch

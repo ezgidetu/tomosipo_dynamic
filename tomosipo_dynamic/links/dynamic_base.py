@@ -1,9 +1,9 @@
 from contextlib import contextmanager
 import warnings
 import tomosipo_dynamic as tsd
-from tomosipo.links.base import Link   #, backends
+from tomosipo.links.base import Link  
 
-### NOT READY TO USE! 
+
 
 backends = [
     # numpy backend is imported by default;
@@ -24,7 +24,7 @@ def geometry_shape(geometry):
     g = geometry
 
     if tsd.geometry.is_timestackedvolume(g):
-        return g.shape
+        return g.volume_geometry.shape + (g.num_bins,)
     elif tsd.geometry.is_scan(g):
         pg = next(iter(g.projection_geometries.values()))
         return (pg.det_shape[0], pg.num_angles, pg.det_shape[1], g.num_bins)     
