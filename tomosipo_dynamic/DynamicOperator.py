@@ -2,6 +2,7 @@ import astra
 import numpy as np
 import tomosipo_dynamic as tsd
 import tomosipo as ts   # just for ts.data! Will be removed
+from tomosipo import Operator
 from tomosipo.Data import Data
 from tomosipo.Operator import to_astra_compatible_operator_geometry
 from tomosipo.astra import (
@@ -216,7 +217,7 @@ class DynamicOperator:
 
     def __getitem__(self, index: Union[int, slice]):
         if isinstance(index, int):
-            return ts.Operator(self.time_stacked_volume_geometry[index], self.scan_geometry[index])
+            return ts.operator(self.time_stacked_volume_geometry[index], self.scan_geometry[index])
         elif isinstance(index, slice):
             return DynamicOperator(self.time_stacked_volume_geometry[index], self.scan_geometry[index])
         else:
