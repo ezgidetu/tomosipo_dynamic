@@ -260,8 +260,8 @@ class ScanGeometry(object):
         ------------
         Updates self._bin_size and self._projection_geometries.
         """
-        self._bin_size = self.num_time_intervals
-        self._num_bins = 1
+        self._bin_size = 1
+        self._num_bins = self.num_time_intervals
         self._projection_geometries = self._generate_projection_geometries() 
 
     def __repr__(self):

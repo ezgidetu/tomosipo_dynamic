@@ -1,4 +1,5 @@
 import astra
+import torch
 import numpy as np
 import tomosipo_dynamic as tsd
 import tomosipo as ts   # just for ts.data! Will be removed
@@ -215,13 +216,19 @@ class DynamicOperator:
     def transpose(self):
         return self._transpose
 
-    def __getitem__(self, index: Union[int, slice]):
+    def __getitem__(self, index: Union[int, slice, torch.Tensor]):
+        if isinstance(index, torch.Tensor):
+            if index.numel() == 1:
+                index = int(index.item())
+            else:
+                raise TypeError("Index must be an int, slice, or scalar torch.Tensor")
+        
         if isinstance(index, int):
             return ts.operator(self.time_stacked_volume_geometry[index], self.scan_geometry[index])
         elif isinstance(index, slice):
             return DynamicOperator(self.time_stacked_volume_geometry[index], self.scan_geometry[index])
         else:
-            raise TypeError("Index must be an integer or a slice")
+            raise TypeError("Index must be an integer or a slice")                
 
     @property
     def T(self):
@@ -265,7 +272,11 @@ class DynamicBackprojectionOperator:
 
     def transpose(self):
         return self.parent
-
+    
+    def __getitem__(self, index: Union[int, slice]):
+        ts_op = self.parent[index]
+        return ts_op.T
+    
     @property
     def T(self):
         return self.transpose()
