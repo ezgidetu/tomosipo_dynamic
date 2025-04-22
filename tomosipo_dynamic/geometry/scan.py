@@ -4,7 +4,7 @@ import numpy as np
 import warnings
 from typing import Union, Callable, Optional, Dict, List
 
-ANGULAR_RANGE = np.pi
+ANGULAR_RANGE = 2*np.pi
 
 def is_scan(g):
     return isinstance(g, ScanGeometry)

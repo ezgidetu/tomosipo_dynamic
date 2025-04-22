@@ -23,7 +23,7 @@ class OperatorFunction(Function):
     @staticmethod
     def forward(ctx, input, operator, num_extra_dims=0, is_2d=False):
         # Detach from autograd graph and store needed metadata
-        ctx.save_for_backward(input.detach())
+        #ctx.save_for_backward(input.detach())
         ctx.operator = operator
         ctx.extra_dims = input.size()[:num_extra_dims]
         ctx.is_2d = is_2d
@@ -51,7 +51,7 @@ class OperatorFunction(Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        input_detached, = ctx.saved_tensors
+        #input_detached, = ctx.saved_tensors
         operator = ctx.operator
         extra_dims = ctx.extra_dims
         is_2d = ctx.is_2d
