@@ -13,11 +13,10 @@ backends = [
 
 def dynamic_link(geometry, arr):
     shape = geometry_shape(geometry)
-    num_partition = geometry.num_bins
     
     for backend in backends:
         if backend.__accepts__(arr):
-            return backend(shape, arr, num_partition)
+            return backend(shape, arr, geometry.num_bins)
     raise ValueError(f"An initial_value of class {type(arr)} is not supported for dynamic linking. ")
 
 def geometry_shape(geometry):
@@ -27,7 +26,7 @@ def geometry_shape(geometry):
         return g.volume_geometry.shape + (g.num_bins,)
     elif tsd.geometry.is_scan(g):
         pg = next(iter(g.projection_geometries.values()))
-        return (pg.det_shape[0], pg.num_angles, pg.det_shape[1], g.num_bins)     
+        return (g.det_shape[0], pg.shape[0], g.det_shape[1], g.num_bins)     
     else:
         raise ValueError(
             f"Geometry '{type(geometry)}' is not supported. Cannot determine if time_stacked_volume or scan geometry."

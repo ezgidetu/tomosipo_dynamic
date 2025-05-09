@@ -56,7 +56,6 @@ class IMWIPMotionOperator(LinearOperator):
     Motion operator using imwip's warping functionalities.
     """
     def __init__(self, motion_geometry):
-        import imwip
         from imwip import AffineWarpingOperator2D, WarpingOperator2D
         self.motion_geometry = motion_geometry
         self.dtype = np.float32

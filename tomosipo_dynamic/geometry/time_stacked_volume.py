@@ -1,20 +1,36 @@
+import tomosipo 
 from tomosipo.geometry.volume_vec import VolumeVectorGeometry
 from tomosipo.geometry.volume import VolumeGeometry
-from typing import Union
+from typing import Union, Tuple, Iterable, Collection
+# TODO: use tomosipo.types
 
 def is_timestackedvolume(g):
     return isinstance(g, TimeStackedVolumeGeometry)
 
+Extent = Union[
+    Tuple[float, float],
+    Tuple[
+        Tuple[float, float],
+        Tuple[float, float],
+        Tuple[float, float],
+    ],
+]
+
 def time_stacked_volume(
-    volume_geometry: VolumeVectorGeometry, num_bins: int
+    *,
+    num_bins: int,
+    shape: Union[int, Tuple[int, int, int], Iterable[int]] = (1, 1, 1),
+    pos: Union[float, Collection[float]] = None,
+    size: Union[float, Tuple[float, float, float], Iterable[float]] = None,
+    extent: Extent = None,     
 ) -> "TimeStackedVolumeGeometry":
     """
     Function to create a TimeStackedVolumeGeometry instance.
 
     Parameters
     ----------
-    volume_geometry : VolumeVectorGeometry
-        The base volume geometry that remains constant across bins.
+    shape, pos, size, extent : 
+        The parameters needed to create the base volume geometry that remains constant across bins.
     num_bins : int
         The number of bins in the dynamic sequence.
 
@@ -23,6 +39,8 @@ def time_stacked_volume(
     TimeStackedVolumeGeometry
         An instance of TimeStackedVolumeGeometry.
     """
+
+    volume_geometry = tomosipo.volume(shape=shape, pos=pos, size=size, extent=extent)
     return TimeStackedVolumeGeometry(volume_geometry, num_bins)
 
 class TimeStackedVolumeGeometry:
@@ -93,7 +111,7 @@ class TimeStackedVolumeGeometry:
     def shape(self):
         return (*self._volume_geometry.shape, self._num_bins)
     '''
-    
+
     @property
     def num_bins(self):
         return self._num_bins
@@ -108,3 +126,8 @@ class TimeStackedVolumeGeometry:
             raise TypeError("volume_geometry must be an instance of VolumeGeometry or VolumeVectorGeometry")
         self._volume_geometry = value
     
+    @num_bins.setter
+    def num_bins(self, value):
+        if not isinstance(value, int) or value <= 0:
+            raise ValueError("num_bins must be a positive integer")
+        self._num_bins = value
