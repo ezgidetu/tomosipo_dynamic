@@ -117,7 +117,8 @@ class DynamicOperator:
             slink = tsvlink.new_empty(self.range_shape, self.num_bins)
 
         for i in range(self.num_bins):
-            slink.data[..., i] = self.astra_compat_operators[i]._fp(volume[...,i])
+            #self.astra_compat_operators[i]._fp(tsvlink.data[...,i],slink.data[..., i])
+            slink.data[..., i] = self.astra_compat_operators[i]._fp(tsvlink.data[...,i])
  
         if isinstance(volume, Data):
             return tomosipo.data(self.scan_geometry, slink.data) # This wont work as Data class does not support scan_geometry!
@@ -125,7 +126,7 @@ class DynamicOperator:
             return slink.data
 
     def _bp(self, projection, out=None): 
-        '''
+        projection = reshape_if_flat(projection, self.range_shape)
         slink = _to_link(self.scan_geometry, projection)
  
         if out is not None:
@@ -134,12 +135,13 @@ class DynamicOperator:
             tsvlink = slink.new_empty(self.domain_shape, self.num_bins)    
         
         for i in range(self.num_bins):
-            tsvlink.data[..., i] = self.astra_compat_operators[i]._bp(projection[...,i])
+            # self.astra_compat_operators[i]._bp(slink.data[...,i],tsvlink.data[..., i])
+            tsvlink.data[..., i] = self.astra_compat_operators[i]._bp(slink.data[...,i])
         '''
-        data = torch.zeros(self.domain_shape, device='cuda') # TODO: this is for test! Backend compatibility will be ensured
-        for i in range(self.num_bins):
-            data[..., i] = self.astra_compat_operators[i]._bp(projection[...,i])        
-        return data
+        data = torch.zeros(self.domain_shape, device=projection.device) # TODO: testing something
+            data[..., i] = self.astra_compat_operators[i]._bp(projection[...,i])    
+        '''    
+        return tsvlink.data
 
     def __call__(self, volume):
         return self._fp(volume)
