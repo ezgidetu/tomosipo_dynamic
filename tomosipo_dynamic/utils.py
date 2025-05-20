@@ -73,7 +73,13 @@ def move_time_to_last(x):
 # TODO: should go to Data module when implemented
 def rebin_projections(y, bin_size):
     is_tensor = isinstance(y, torch.Tensor)
-    y_np = y.cpu().numpy() if is_tensor else y
+
+    if is_tensor:
+        device = y.device
+        dtype = y.dtype
+        y_np = to_numpy(y)
+    else:
+        y_np = y
 
     if y_np.ndim != 4:
         raise ValueError(f"Expected shape (det_row, bin_size, det_col, num_bins), got {y_np.shape}")
@@ -81,33 +87,15 @@ def rebin_projections(y, bin_size):
     det_row, old_bin_size, det_col, old_num_bins = y_np.shape
     total_proj = old_bin_size * old_num_bins
     new_num_bins = total_proj // bin_size
-    total_used = bin_size * new_num_bins
+    total_used = new_num_bins * bin_size
 
-    # Flatten temporal dimension
-    y_flat = y_np.transpose(0, 2, 1, 3).reshape(det_row, det_col, total_proj)
-    y_flat = y_flat[:, :, :total_used]
+    y_flat = y_np.transpose(1, 3, 0, 2).reshape(-1, det_row, det_col) # (total_proj, det_row, det_col)
 
-    # Rebin
-    y_binned = y_flat.reshape(det_row, det_col, bin_size, new_num_bins)
-    y_binned = y_binned.transpose(0, 2, 1, 3)  # -> (det_row, bin_size, det_col, new_num_bins)
+    y_binned = y_flat[:total_used].reshape(new_num_bins, bin_size, det_row, det_col)
+    y_binned = y_binned.transpose(2, 1, 3, 0)  # Back to (det_row, bin_size, det_col, new_num_bins)
 
-    return torch.from_numpy(y_binned) if is_tensor else y_binned
-
-def rebin_projections_temp(y, bin_size):
-    if isinstance(y, torch.Tensor):
-        y_np = y.squeeze(0).cpu()  # (projections, detector, bins)
-        permuted = y_np.permute(2, 0, 1)  # (bins, projections, detector)
-        flat_proj = permuted.reshape(-1, y_np.shape[1])  # (total_proj, detector)
-        num_bins = flat_proj.shape[0] // bin_size
-        binned_proj = flat_proj[:num_bins * bin_size].reshape(num_bins, bin_size, y_np.shape[1])
-        binned = binned_proj.permute(1, 2, 0).unsqueeze(0)  # (1, bin_size, detectors, num_bins)
+    if is_tensor:
+        return torch.tensor(y_binned, device=device, dtype=dtype)
     else:
-        y_np = y.squeeze(0)  # (sources, detectors, frames)
-        flat_proj = y_np.transpose(2, 0, 1).reshape(-1, y_np.shape[1])  # (total_proj, detectors)
-        num_bins = flat_proj.shape[0] // bin_size
-        binned_proj = flat_proj[:num_bins * bin_size].reshape(num_bins, bin_size, y_np.shape[1])
-        binned = binned_proj.transpose(1, 2, 0)[np.newaxis, ...]  # (1, bin_size, detectors, num_bins)
-
-    return binned
-
+        return y_binned
 

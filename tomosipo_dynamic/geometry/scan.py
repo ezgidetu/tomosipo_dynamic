@@ -6,14 +6,14 @@ from tomosipo.astra import from_astra
 from typing import Union, Optional, Dict, List, Tuple
 # TODO: use tomosipo.types
 
-ANGULAR_RANGE = 2*np.pi
+ANGULAR_RANGE = np.pi
 
 def is_scan(g):
     return isinstance(g, ScanGeometry)
 
 def scan(
     *,
-    sources_angles: Union[float, List[float]] = 0.0,
+    source_angles: Union[float, List[float]] = 0.0,
     is_rotational: bool = True,
     num_time_intervals: int = None,
     angular_increment: Optional[float] = None,
@@ -27,7 +27,7 @@ def scan(
 
     Parameters
     ----------
-    sources_angles : float or list of float, optional
+    source_angles : float or list of float, optional
         Angle(s) for the sources in radians. A single float or a list matching `num_sources`. 
         Default is 0.0.
 
@@ -52,7 +52,7 @@ def scan(
         Physical detector size. If None, defaults to det_shape
 
     pg_params : dict or None, optional
-        Additional parameters for the tomosipo projection geometry (e.g., 'cone_angle', 'src_orig_dist').
+        Additional parameters for the tomosipo projection geometry (e.g., 'cone_angle', 'src_orig_dist', 'src_det_dist').
 
     This function is for standard geometry generation using source angles and projection parameters.
     Use `scan_vec()` for raw Astra vectors.
@@ -63,13 +63,13 @@ def scan(
         A parameterized scan geometry object.
     """
     if not (
-        isinstance(sources_angles, (int, float)) or
-        (isinstance(sources_angles, list) and all(isinstance(item, (int, float)) for item in sources_angles))
+        isinstance(source_angles, (int, float)) or
+        (isinstance(source_angles, list) and all(isinstance(item, (int, float)) for item in source_angles))
     ):
-        raise TypeError("sources_angles must be a float or a list of floats.")
+        raise TypeError("source_angles must be a float or a list of floats.")
 
-    if isinstance(sources_angles, (int, float)):
-        sources_angles = [sources_angles]
+    if isinstance(source_angles, (int, float)):
+        source_angles = [source_angles]
 
     if num_time_intervals is None:
         num_time_intervals = int(np.rad2deg(ANGULAR_RANGE))
@@ -86,7 +86,7 @@ def scan(
         det_size = det_shape
 
     return ScanGeometry(
-        sources_angles=sources_angles,
+        source_angles=source_angles,
         is_rotational=is_rotational,
         num_time_intervals=num_time_intervals,
         angular_increment=angular_increment,
@@ -136,9 +136,9 @@ def scan_vec(
 class ScanGeometry:
     def __init__(
         self,
-        sources_angles=0.0,
+        source_angles=0.0,
         is_rotational=True,
-        num_time_intervals=180,
+        num_time_intervals=None,
         angular_increment=None,
         pg_type='parallel',
         pg_params=None,
@@ -150,8 +150,8 @@ class ScanGeometry:
 
         Use `ScanGeometry.from_vectors(...)` to create from raw Astra vectors.
         """
-        self._sources_angles = sources_angles
-        self._num_sources = len(sources_angles)
+        self._source_angles = source_angles
+        self._num_sources = len(source_angles)
         self._is_rotational = is_rotational
         self._num_time_intervals = num_time_intervals
         self._angular_increment = angular_increment
@@ -188,7 +188,7 @@ class ScanGeometry:
             Raw Astra geometry vectors (e.g., from calibration or loading).
         """
         obj = cls.__new__(cls)
-        obj._sources_angles = None
+        obj._source_angles = None
         obj._num_sources = None
         obj._is_rotational = None
         obj._num_time_intervals = None
@@ -224,7 +224,7 @@ class ScanGeometry:
         for t in range(self._num_time_intervals):
             angles_t = [
                 ((base_angle + t * angular_inc) % ANGULAR_RANGE, s_idx)
-                for s_idx, base_angle in enumerate(self._sources_angles)
+                for s_idx, base_angle in enumerate(self._source_angles)
             ]
             projection_angles[t] = angles_t
 
@@ -351,7 +351,7 @@ class ScanGeometry:
             # Parametric geometry
             lines.extend([
                 f"  num_sources={self._num_sources},",
-                f"  sources_angles={self._sources_angles},",
+                f"  source_angles={self._source_angles},",
                 f"  is_rotational={self._is_rotational},",
                 f"  num_time_intervals={self._num_time_intervals},",
                 f"  angular_increment={self._angular_increment},",
@@ -416,11 +416,11 @@ class ScanGeometry:
         
     # Getters
     @property
-    def sources_angles(self) -> Union[float, List[float]]:
+    def source_angles(self) -> Union[float, List[float]]:
         """Return a copy of the sources angles (or the value if not a list)."""
-        if isinstance(self._sources_angles, list):
-            return self._sources_angles.copy()
-        return self._sources_angles
+        if isinstance(self._source_angles, list):
+            return self._source_angles.copy()
+        return self._source_angles
 
     @property
     def num_sources(self) -> int:
