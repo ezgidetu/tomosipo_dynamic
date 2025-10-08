@@ -4,9 +4,10 @@ import numpy as np
 import tomosipo_dynamic as tsd
 from tomosipo import Operator
 from tomosipo.Data import Data
+from tomosipo_dynamic.DynamicData import DynamicData, is_dynamic_data
 from typing import Union
 from tomosipo_dynamic.utils import reshape_if_flat
-   
+
 def _to_link(dynamic_geometry, x):
     if isinstance(x, Data):
         return x.link
@@ -14,6 +15,7 @@ def _to_link(dynamic_geometry, x):
         return tsd.dynamic_link(dynamic_geometry, x)
 
 # TODO: This is temporary! A helper function to go from *_vec to geom. --- RESOLVED and REMOVED
+'''
 def _from_vec(scan_geometry, i):
     """
     Convert vector geometry (parallel_vec or cone_vec) to scalar geometry
@@ -65,7 +67,7 @@ def _from_vec(scan_geometry, i):
 
     else:
         raise TypeError("Unsupported geometry type.")
-
+'''
 def dynamicoperator(time_stacked_volume_geometry, 
                     scan_geometry,
                     voxel_supersampling=1,
@@ -105,9 +107,31 @@ class DynamicOperator:
             # TODO: temporary conversion from vec to geom:             self.scan_geometry._from_vec(self.scan_geometry, i)
             projection_geom = self.scan_geometry[i] #_from_vec(self.scan_geometry, i)
             astra_compat_operators[i] = tomosipo.operator(self.time_stacked_volume_geometry[i], projection_geom, self.voxel_supersampling, self.detector_supersampling, self.additive)
-        return astra_compat_operators
+        return astra_compat_operators       
 
     def _fp(self, volume, out=None):
+        # --- streaming path if input is DynamicData ---
+        if is_dynamic_data(volume):
+            x0 = reshape_if_flat(volume.frame_at(0), self[0].domain_shape)
+            vlink0 = tomosipo.link(self.time_stacked_volume_geometry[0], x0)
+
+            if out is not None:
+                plink0 = tomosipo.link(self.scan_geometry[0], out)
+            else:
+                plink0 = vlink0.new_empty(self[0].range_shape)  # per-time scan buffer
+
+            def fp_frame_fn(i: int, out_buf=None):
+                x_i = reshape_if_flat(volume.frame_at(i), self[i].domain_shape)
+                ret = self.astra_compat_operators[i]._fp(x_i, out_buf)
+                return ret if ret is not None else out_buf
+
+            out_buf = plink0.data
+            frame_fn = (lambda buf: lambda i: fp_frame_fn(i, buf))(out_buf)
+
+            y_dyn = tsd.dynamic_data(self.scan_geometry, frame_fn=frame_fn)
+            return y_dyn
+
+        # --- materialized path ---
         volume = reshape_if_flat(volume, self.domain_shape)
         tsvlink = _to_link(self.time_stacked_volume_geometry, volume)
 
@@ -117,31 +141,53 @@ class DynamicOperator:
             slink = tsvlink.new_empty(self.range_shape, self.num_bins)
 
         for i in range(self.num_bins):
-            #self.astra_compat_operators[i]._fp(tsvlink.data[...,i],slink.data[..., i])
-            slink.data[..., i] = self.astra_compat_operators[i]._fp(tsvlink.data[...,i])
- 
-        if isinstance(volume, Data):
-            return tomosipo.data(self.scan_geometry, slink.data) # This wont work as Data class does not support scan_geometry!
-        else:
-            return slink.data
+            xi = tsvlink.data[..., i]
+            ret = self.astra_compat_operators[i]._fp(xi, slink.data[..., i])
+            if ret is not None:
+                slink.data[..., i] = ret
 
-    def _bp(self, projection, out=None): 
+        return slink.data
+
+
+    def _bp(self, projection, out=None):
+        # --- streaming path if input is DynamicData ---
+        if is_dynamic_data(projection):
+            y0 = reshape_if_flat(projection.frame_at(0), self[0].range_shape)
+            plink0 = tomosipo.link(self.scan_geometry[0], y0)
+
+            if out is not None:
+                vlink0 = tomosipo.link(self.time_stacked_volume_geometry[0], out)
+            else:
+                vlink0 = plink0.new_empty(self[0].domain_shape)  # per-time volume buffer
+
+            def bp_frame_fn(i: int, out_buf=None):
+                y_i = reshape_if_flat(projection.frame_at(i), self[i].range_shape)
+                ret = self.astra_compat_operators[i]._bp(y_i, out_buf)
+                return ret if ret is not None else out_buf
+
+            out_buf = vlink0.data
+            frame_fn = (lambda buf: lambda i: bp_frame_fn(i, buf))(out_buf)
+
+            x_dyn = tsd.dynamic_data(self.time_stacked_volume_geometry, frame_fn=frame_fn)
+            return x_dyn
+
+        # --- materialized path (arrays or explicit 'out') ---
         projection = reshape_if_flat(projection, self.range_shape)
         slink = _to_link(self.scan_geometry, projection)
- 
+
         if out is not None:
             tsvlink = _to_link(self.time_stacked_volume_geometry, out)
         else:
-            tsvlink = slink.new_empty(self.domain_shape, self.num_bins)    
-        
+            tsvlink = slink.new_empty(self.domain_shape, self.num_bins)
+
         for i in range(self.num_bins):
-            # self.astra_compat_operators[i]._bp(slink.data[...,i],tsvlink.data[..., i])
-            tsvlink.data[..., i] = self.astra_compat_operators[i]._bp(slink.data[...,i])
-        '''
-        data = torch.zeros(self.domain_shape, device=projection.device) # TODO: testing something
-            data[..., i] = self.astra_compat_operators[i]._bp(projection[...,i])    
-        '''    
+            yi = slink.data[..., i]
+            ret = self.astra_compat_operators[i]._bp(yi, tsvlink.data[..., i])
+            if ret is not None:
+                tsvlink.data[..., i] = ret
+
         return tsvlink.data
+
 
     def __call__(self, volume):
         return self._fp(volume)

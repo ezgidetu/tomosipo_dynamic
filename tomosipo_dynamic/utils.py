@@ -98,4 +98,22 @@ def rebin_projections(y, bin_size):
         return torch.tensor(y_binned, device=device, dtype=dtype)
     else:
         return y_binned
+    
+
+def rebin_projections_temp(y, bin_size):
+    if isinstance(y, torch.Tensor):
+        y_np = y.squeeze(0).cpu()  # (projections, detector, bins)
+        permuted = y_np.permute(2, 0, 1)  # (bins, projections, detector)
+        flat_proj = permuted.reshape(-1, y_np.shape[1])  # (total_proj, detector)
+        num_bins = flat_proj.shape[0] // bin_size
+        binned_proj = flat_proj[:num_bins * bin_size].reshape(num_bins, bin_size, y_np.shape[1])
+        binned = binned_proj.permute(1, 2, 0).unsqueeze(0)  # (1, bin_size, detectors, num_bins)
+    else:
+        y_np = y.squeeze(0)  # (sources, detectors, frames)
+        flat_proj = y_np.transpose(2, 0, 1).reshape(-1, y_np.shape[1])  # (total_proj, detectors)
+        num_bins = flat_proj.shape[0] // bin_size
+        binned_proj = flat_proj[:num_bins * bin_size].reshape(num_bins, bin_size, y_np.shape[1])
+        binned = binned_proj.transpose(1, 2, 0)[numpy.newaxis, ...]  # (1, bin_size, detectors, num_bins)
+
+    return binned
 
