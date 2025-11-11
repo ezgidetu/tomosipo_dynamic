@@ -1,5 +1,4 @@
 # tomosipo_dynamic/dynamic_data.py
-import astra
 import numpy as np
 import tomosipo as ts
 from typing import Optional, Callable, Any
@@ -82,82 +81,110 @@ class DynamicData:
     @property
     def shape(self):
         # Materialized data shape implied by geometry (no materialization performed)
+        from tomosipo_dynamic.links.dynamic_base import geometry_shape        
         return geometry_shape(self.geometry)
 
-    def materialize(self, *, copy=True, dtype=None, progress=False) -> np.ndarray:
-        """
-        Materialize ALL frames into a time-last ndarray.
-        """
+    def materialize(self, *, copy=True, dtype=None, progress=False, device=None):
         out = []
-        if progress:            
-            print(f"Materializing... (0/{self._T})")        
         for t in range(self._T):
             f = self.frame_at(t)
-            # to numpy + deep copy
             if _HAS_TORCH and isinstance(f, torch.Tensor):
-                arr = f.detach().cpu().numpy()
+                if device is not None:
+                    f = f.to(device)
+                if copy:
+                    f = f.clone()
+                if dtype is not None:
+                    f = f.to(dtype=getattr(torch, np.dtype(dtype).name))
+                out.append(f)
             else:
                 arr = np.asarray(f)
-            if copy:
-                arr = arr.copy()
-            if dtype is not None and arr.dtype != dtype:
-                arr = arr.astype(dtype, copy=False)
-            out.append(arr)
+                if copy:
+                    arr = arr.copy()
+                if dtype is not None and arr.dtype != dtype:
+                    arr = arr.astype(dtype, copy=False)
+                out.append(arr)
             if progress:
                 print(f"Materializing... ({t+1}/{self._T})")
-        return np.stack(out, axis=-1)
+
+        if _HAS_TORCH and any(isinstance(x, torch.Tensor) for x in out):
+            return torch.stack(out, dim=0)
+        else:
+            return np.stack(out, axis=0)
     
-    def materialize_slice_stack(self, axis: str, index: int, *, t_start=0, t_stop=None, t_step=1, copy=True, normalize=False, dtype=None):
-        """
-        Stack 2D slices over time from per-frame (rows, views, cols).
-        Axes:
-        - 'y' (radiograph): fix view  -> slice = frame[:, index, :]       -> (rows, cols)
-        - 'x' (col line) : fix col   -> slice = frame[:, :, index]       -> (rows, views)
-        - 'z' (row line) : fix row   -> slice = frame[index, :, :]       -> (views, cols)
-        Aliases:
-        y: {'y','view','views','angle'}
-        x: {'x','col','det_col'}
-        z: {'z','row','det_row'}
-        """
+    def materialize_slice_stack(self, axis: str, index: int, *,
+                                t_start=0, t_stop=None, t_step=1,
+                                copy=True, normalize=False, dtype=None, device=None):
         axmap = {
-            **{k:1 for k in ('y','view','views','angle')},
-            **{k:2 for k in ('x','col','det_col')},
-            **{k:0 for k in ('z','row','det_row')},
+            **{k: 1 for k in ('y', 'view', 'views', 'angle')},
+            **{k: 2 for k in ('x', 'col', 'det_col')},
+            **{k: 0 for k in ('z', 'row', 'det_row')},
         }
         ax = axmap.get(axis.lower())
         if ax is None:
             raise ValueError("axis ∈ {'y','view','views','angle','x','col','det_col','z','row','det_row'}")
 
-        T = len(self); t_stop = T if t_stop is None else min(t_stop, T)
+        T = len(self)
+        t_stop = T if t_stop is None else min(t_stop, T)
         times = range(t_start, t_stop, t_step)
-        if not times: raise ValueError("Empty time range.")
+        if not times:
+            raise ValueError("Empty time range.")
 
         f0 = self.frame_at(times.start)
-        if f0.ndim != 3: raise ValueError(f"Per-frame must be 3D, got {f0.shape}.")
-        R,V,C = f0.shape
-        sizes = (R,V,C)
-        if not (0 <= index < sizes[ax]): raise IndexError(f"index {index} out of bounds for axis {ax} (size {sizes[ax]})")
+        if _HAS_TORCH and isinstance(f0, torch.Tensor) and device is not None:
+            f0 = f0.to(device)
 
-        # output (H,W) given axis
-        H,W = ((R,V) if ax==2 else (R,C) if ax==1 else (V,C))
-        out = np.empty((H,W,len(times)), dtype=(dtype or f0.dtype))
+        if f0.ndim != 3:
+            raise ValueError(f"Per-frame must be 3D, got {f0.shape}.")
+        R, V, C = f0.shape
+        sizes = (R, V, C)
+        if not (0 <= index < sizes[ax]):
+            raise IndexError(f"index {index} out of bounds for axis {ax} (size {sizes[ax]})")
+
+        H, W = ((R, V) if ax == 2 else (R, C) if ax == 1 else (V, C))
+
+        is_torch = _HAS_TORCH and isinstance(f0, torch.Tensor)
+        if is_torch:
+            stack = []
+        else:
+            stack = np.empty((len(times), H, W), dtype=(dtype or f0.dtype))
 
         def slc(a):
-            return (a[:, :, index] if ax==2 else a[:, index, :] if ax==1 else a[index, :, :])
+            return (a[:, :, index] if ax == 2 else a[:, index, :] if ax == 1 else a[index, :, :])
 
-        for k,t in enumerate(times):
-            s = slc(self.frame_at(t))
-            if copy: s = s.copy()  # dynamic buffer is reused
-            if normalize:
-                mn, mx = float(np.nanmin(s)), float(np.nanmax(s))
-                s = (s - mn) / (mx - mn + 1e-12)
-                if dtype is None: s = s.astype(np.float32, copy=False)
-            elif dtype is not None:
-                s = s.astype(dtype, copy=False)
-            out[..., k] = s
-        return out
+        for k, t in enumerate(times):
+            s = self.frame_at(t)
+            if _HAS_TORCH and isinstance(s, torch.Tensor) and device is not None:
+                s = s.to(device)
+            s = slc(s)
+            if is_torch:
+                if copy:
+                    s = s.clone()
+                if normalize:
+                    mn = float(s.min())
+                    mx = float(s.max())
+                    s = (s - mn) / (mx - mn + 1e-12)
+                    if dtype is not None:
+                        s = s.to(dtype=getattr(torch, np.dtype(dtype).name))
+                elif dtype is not None:
+                    s = s.to(dtype=getattr(torch, np.dtype(dtype).name))
+                stack.append(s)
+            else:
+                if copy:
+                    s = s.copy()
+                if normalize:
+                    mn, mx = float(np.nanmin(s)), float(np.nanmax(s))
+                    s = (s - mn) / (mx - mn + 1e-12)
+                    if dtype is None:
+                        s = s.astype(np.float32, copy=False)
+                elif dtype is not None:
+                    s = s.astype(dtype, copy=False)
+                stack[k, ...] = s
 
-    def frame_at(self, t: int) -> np.ndarray:
+        if is_torch:
+            return torch.stack(stack, dim=0)
+        return stack
+
+    def frame_at(self, t: int) -> Any:
         if self._frames is not None:
             return self._frames[t]
         return self._frame_fn(t)
@@ -184,12 +211,10 @@ class DynamicData:
     def timestamps(self):
         return getattr(self.geometry, "timestamps", None)
 
-
 def _as_numpy(x: Any) -> np.ndarray:
     if _HAS_TORCH and isinstance(x, torch.Tensor):
         return x.detach().cpu().numpy()
     return np.asarray(x)
-
 
 def _filled_like_geom(geom, value: float) -> np.ndarray:
     tmp = ts.link(geom, None)

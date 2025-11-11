@@ -2,11 +2,10 @@ import torch
 import tomosipo 
 import numpy as np
 import tomosipo_dynamic as tsd
-from tomosipo import Operator
+from tomosipo.astra import direct_fp, direct_bp
 from tomosipo.Data import Data
 from tomosipo_dynamic.DynamicData import DynamicData, is_dynamic_data
 from typing import Union
-from tomosipo_dynamic.utils import reshape_if_flat
 
 def _to_link(dynamic_geometry, x):
     if isinstance(x, Data):
@@ -14,60 +13,6 @@ def _to_link(dynamic_geometry, x):
     else:
         return tsd.dynamic_link(dynamic_geometry, x)
 
-# TODO: This is temporary! A helper function to go from *_vec to geom. --- RESOLVED and REMOVED
-'''
-def _from_vec(scan_geometry, i):
-    """
-    Convert vector geometry (parallel_vec or cone_vec) to scalar geometry
-    usable by ASTRA and tomosipo.operator.
-
-    WARNING: Only works for:
-      - Perfect circular cone-beam (assumes DSO = DOD = ||src - det|| / 2)
-      - Parallel beam with uniform ray direction and known angles
-    """
-    geom_i = scan_geometry[i]
-
-    if not geom_i.is_vec:
-        return geom_i
-
-    try:
-        angles = [angle for angle, _ in scan_geometry.projection_angles[i]]
-    except (AttributeError, TypeError):
-        raise ValueError("Scan geometry does not store angles; cannot convert.")
-
-    det_shape = geom_i.det_shape
-
-    det_u = geom_i.det_u[0] if geom_i.det_u.ndim == 2 else geom_i.det_u
-    det_v = geom_i.det_v[0] if geom_i.det_v.ndim == 2 else geom_i.det_v
-
-    det_height = np.linalg.norm(det_v) * det_shape[0]  # vertical (rows)
-    det_width = np.linalg.norm(det_u) * det_shape[1]   # horizontal (cols)
-
-    if geom_i.is_parallel:
-        return tomosipo.parallel(
-            angles=angles,
-            shape=det_shape,
-            size=(det_height, det_width)
-        )
-
-    elif geom_i.is_cone:
-        src = geom_i.src_pos[0] if geom_i.src_pos.ndim == 2 else geom_i.src_pos
-        det = geom_i.det_pos[0] if geom_i.det_pos.ndim == 2 else geom_i.det_pos
-        D = np.linalg.norm(src - det)
-        DSO = D / 2
-        DOD = D / 2
-
-        return tomosipo.cone(
-            angles=angles,
-            shape=det_shape,
-            size=(det_height, det_width),
-            dso=DSO,
-            dod=DOD
-        )
-
-    else:
-        raise TypeError("Unsupported geometry type.")
-'''
 def dynamicoperator(time_stacked_volume_geometry, 
                     scan_geometry,
                     voxel_supersampling=1,
@@ -87,7 +32,6 @@ def dynamicoperator(time_stacked_volume_geometry,
 class DynamicOperator:
     """
     A matrix-free dynamic tomography projection operator.
-    TODO: option to store operators contiguously? Dict is good for random batches but what about batch consistent sampling?
 
     """
     def __init__(self, time_stacked_volume_geometry, scan_geometry, voxel_supersampling=1, detector_supersampling=1, additive=False):
@@ -97,22 +41,24 @@ class DynamicOperator:
         self.voxel_supersampling=voxel_supersampling
         self.detector_supersampling=detector_supersampling
         self.additive=additive
-
-        self.astra_compat_operators = self._create_operators()        
-        self._transpose = DynamicBackprojectionOperator(self)
+    
+        self.astra_compat_operators = self._create_operators()     
+        self._transpose = DynamicBackprojectionOperator(self)        
 
     def _create_operators(self):
         astra_compat_operators = {}
         for i in range(self.num_bins):         
             # TODO: temporary conversion from vec to geom:             self.scan_geometry._from_vec(self.scan_geometry, i)
             projection_geom = self.scan_geometry[i] #_from_vec(self.scan_geometry, i)
-            astra_compat_operators[i] = tomosipo.operator(self.time_stacked_volume_geometry[i], projection_geom, self.voxel_supersampling, self.detector_supersampling, self.additive)
-        return astra_compat_operators       
-
+            astra_compat_operators[i] = tomosipo.operator(self.time_stacked_volume_geometry[i], 
+                                                          projection_geom, self.voxel_supersampling, 
+                                                          self.detector_supersampling, self.additive)
+        return astra_compat_operators
+    
     def _fp(self, volume, out=None):
         # --- streaming path if input is DynamicData ---
         if is_dynamic_data(volume):
-            x0 = reshape_if_flat(volume.frame_at(0), self[0].domain_shape)
+            x0 = self[0]._coerce_domain_shape(volume.frame_at(0)) #x0 = reshape_if_flat(volume.frame_at(0), self[0].domain_shape)
             vlink0 = tomosipo.link(self.time_stacked_volume_geometry[0], x0)
 
             if out is not None:
@@ -121,7 +67,7 @@ class DynamicOperator:
                 plink0 = vlink0.new_empty(self[0].range_shape)  # per-time scan buffer
 
             def fp_frame_fn(i: int, out_buf=None):
-                x_i = reshape_if_flat(volume.frame_at(i), self[i].domain_shape)
+                x_i = self[i]._coerce_domain_shape(volume.frame_at(i))  #x_i = reshape_if_flat(volume.frame_at(i), self[i].domain_shape)
                 ret = self.astra_compat_operators[i]._fp(x_i, out_buf)
                 return ret if ret is not None else out_buf
 
@@ -132,7 +78,7 @@ class DynamicOperator:
             return y_dyn
 
         # --- materialized path ---
-        volume = reshape_if_flat(volume, self.domain_shape)
+        volume = self._coerce_domain_shape(volume)  #volume = reshape_if_flat(volume, self.domain_shape)
         tsvlink = _to_link(self.time_stacked_volume_geometry, volume)
 
         if out is not None:
@@ -140,19 +86,25 @@ class DynamicOperator:
         else:
             slink = tsvlink.new_empty(self.range_shape, self.num_bins)
 
+        vlinks = []
+        plinks = []
         for i in range(self.num_bins):
-            xi = tsvlink.data[..., i]
-            ret = self.astra_compat_operators[i]._fp(xi, slink.data[..., i])
-            if ret is not None:
-                slink.data[..., i] = ret
+            xi_view = tsvlink.data[i, ...]
+            yi_view = slink.data[i, ...]
+            vlinks.append(tomosipo.link(self.time_stacked_volume_geometry[i], xi_view))
+            plinks.append(tomosipo.link(self.scan_geometry[i], yi_view))
+
+        for i in range(self.num_bins):
+            op = self.astra_compat_operators[i]
+            direct_fp(op.astra_projector, vlinks[i], plinks[i], additive=False)
 
         return slink.data
 
 
     def _bp(self, projection, out=None):
         # --- streaming path if input is DynamicData ---
-        if is_dynamic_data(projection):
-            y0 = reshape_if_flat(projection.frame_at(0), self[0].range_shape)
+        if is_dynamic_data(projection):           
+            y0 = self[0]._coerce_range_shape(projection.frame_at(0)) #y0 = reshape_if_flat(projection.frame_at(0), self[0].range_shape)
             plink0 = tomosipo.link(self.scan_geometry[0], y0)
 
             if out is not None:
@@ -160,8 +112,8 @@ class DynamicOperator:
             else:
                 vlink0 = plink0.new_empty(self[0].domain_shape)  # per-time volume buffer
 
-            def bp_frame_fn(i: int, out_buf=None):
-                y_i = reshape_if_flat(projection.frame_at(i), self[i].range_shape)
+            def bp_frame_fn(i: int, out_buf=None):                
+                y_i = self[i]._coerce_range_shape(projection.frame_at(i)) #y_i = reshape_if_flat(projection.frame_at(i), self[i].range_shape)
                 ret = self.astra_compat_operators[i]._bp(y_i, out_buf)
                 return ret if ret is not None else out_buf
 
@@ -172,7 +124,7 @@ class DynamicOperator:
             return x_dyn
 
         # --- materialized path (arrays or explicit 'out') ---
-        projection = reshape_if_flat(projection, self.range_shape)
+        projection = self._coerce_range_shape(projection) #projection = reshape_if_flat(projection, self.range_shape)
         slink = _to_link(self.scan_geometry, projection)
 
         if out is not None:
@@ -180,20 +132,62 @@ class DynamicOperator:
         else:
             tsvlink = slink.new_empty(self.domain_shape, self.num_bins)
 
-        for i in range(self.num_bins):
-            yi = slink.data[..., i]
-            ret = self.astra_compat_operators[i]._bp(yi, tsvlink.data[..., i])
-            if ret is not None:
-                tsvlink.data[..., i] = ret
+        vol_view = tsvlink.data        
+        is_torch = isinstance(vol_view, torch.Tensor)
+        spatial_shape = vol_view.shape[1:]
+        B = self.num_bins
+        '''
+        for i in range(B):
+            op = self.astra_compat_operators[i]
 
+            yi = slink.data[i, ...]
+            if isinstance(yi, torch.Tensor) and not yi.is_contiguous():
+                yi = yi.contiguous()
+
+            plink = tomosipo.link(op.astra_compat_pg, yi)
+
+            vlink = tomosipo.link(op.astra_compat_vg, vol_view[i, ...])
+
+            direct_bp(op.astra_projector, vlink, plink, additive=op.additive)
+
+        '''
+        if is_torch:
+            temp = torch.empty(spatial_shape,
+                                device=vol_view.device,
+                                dtype=torch.float32)
+        else:
+            temp = np.empty(spatial_shape, dtype=np.float32)
+
+        for i in range(B):
+            op = self.astra_compat_operators[i]
+
+            yi = slink.data[i, ...]
+            if isinstance(yi, torch.Tensor) and not yi.is_contiguous():
+                yi = yi.contiguous()
+
+            plink = tomosipo.link(op.astra_compat_pg, yi)
+
+            if is_torch:
+                temp.copy_(vol_view[i, ...])
+            else:
+                np.copyto(temp, vol_view[i, ...])
+
+            vlink = tomosipo.link(op.astra_compat_vg, temp)
+
+            direct_bp(op.astra_projector, vlink, plink, additive=op.additive)
+
+            if is_torch:
+                vol_view[i, ...].copy_(temp)
+            else:
+                np.copyto(vol_view[i, ...], temp)
+        
         return tsvlink.data
-
-
-    def __call__(self, volume):
-        return self._fp(volume)
-
+    
     def transpose(self):
         return self._transpose
+    
+    def __call__(self, volume, out=None):
+        return self._fp(volume, out)
 
     def __getitem__(self, index: Union[int, slice, torch.Tensor]):
         if isinstance(index, torch.Tensor):
@@ -208,7 +202,120 @@ class DynamicOperator:
             return DynamicOperator(self.time_stacked_volume_geometry[index], self.scan_geometry[index], self.voxel_supersampling, self.detector_supersampling, self.additive)
         else:
             raise TypeError("Index must be an integer or a slice")                
+       
+    def _coerce_range_shape(self, data):
+        target = tuple(self.range_shape)
+        if len(target) != 4:
+            raise ValueError(
+                f"{self.__class__.__name__} expects 4D range_shape (det_rows, bin_size, det_cols, num_bins); got {target}"
+            )
 
+        num_bins_exp, det_rows_exp, bin_size_exp, det_cols_exp = target
+
+        if tuple(data.shape) == target:
+            return data
+
+        expected_size = int(np.prod(target))
+        actual_size   = int(np.prod(data.shape))
+
+        if data.ndim == 1 and actual_size == expected_size:
+            return data.reshape(target)
+
+        if data.ndim == 3:
+            det_rows, nproj_total, det_cols = data.shape 
+
+            if det_rows != det_rows_exp:
+                raise ValueError(
+                    f"{self.__class__.__name__}._coerce_range: det_rows={det_rows} "
+                    f"!= det_rows_exp={det_rows_exp}"
+                )
+            if det_cols != det_cols_exp:
+                raise ValueError(
+                    f"{self.__class__.__name__}._coerce_range: det_cols={det_cols} "
+                    f"!= det_cols_exp={det_cols_exp}"
+                )
+
+            if nproj_total % num_bins_exp != 0:
+                raise ValueError(
+                    f"{self.__class__.__name__}._coerce_range: cannot split "
+                    f"{nproj_total} projections into {num_bins_exp} bins"
+                )
+
+            bin_size = nproj_total // num_bins_exp
+            if bin_size != bin_size_exp:
+                raise ValueError(
+                    f"{self.__class__.__name__}._coerce_range: inferred Vpb={bin_size} "
+                    f"!= expected {bin_size_exp}"
+                )
+
+            data = data.reshape(det_rows_exp, bin_size_exp, num_bins_exp, det_cols_exp)
+            if isinstance(data, torch.Tensor):                
+                data = data.permute(2, 0, 1, 3).contiguous()
+            else:            
+                data = np.transpose(data, (2, 0, 1, 3))
+
+            if tuple(data.shape) != target:
+                raise ValueError(
+                    f"{self.__class__.__name__}._coerce_range: after reshape "
+                    f"got {tuple(data.shape)}, expected {target}"
+                )
+
+            return data
+
+        raise ValueError(
+            f"{self.__class__.__name__}._coerce_range: cannot coerce input of shape "
+            f"{tuple(data.shape)} (size {actual_size}) to {target} (size {expected_size})"
+        )
+
+    def _coerce_domain_shape(self, vol):
+        target = tuple(self.domain_shape)
+        if len(target) < 2:
+            raise ValueError(
+                f"{self.__class__.__name__} expects domain_shape with time last, "
+                f"got {target}"
+            )
+
+        num_bins_exp  = target[0]
+        spatial_shape = target[1:]
+
+        if tuple(vol.shape) == target:
+            return vol
+
+        expected_size = int(np.prod(target))
+        actual_size   = int(np.prod(vol.shape))
+
+        if vol.ndim == 1 and actual_size == expected_size:
+            return vol.reshape(target)
+
+        if vol.ndim == len(target):
+            last_dim  = vol.shape[-1]
+            first_dim = vol.shape[0]
+            middle_shape = tuple(vol.shape[1:])
+
+            if last_dim == num_bins_exp and tuple(vol.shape[:-1]) == spatial_shape:
+                permute_order = (vol.ndim - 1,) + tuple(range(0, vol.ndim - 1))
+
+                if isinstance(vol, torch.Tensor):
+                    vol = vol.permute(*permute_order).contiguous()
+                else:
+                    vol = np.transpose(vol, permute_order)
+
+                if tuple(vol.shape) != target:
+                    raise ValueError(
+                        f"{self.__class__.__name__}._coerce_domain: after permute "
+                        f"got {tuple(vol.shape)}, expected {target}"
+                    )
+
+                return vol
+
+            if first_dim == num_bins_exp and middle_shape == spatial_shape:
+                return vol
+
+        raise ValueError(
+            f"{self.__class__.__name__}._coerce_domain: cannot coerce input of shape "
+            f"{tuple(vol.shape)} (size {actual_size}) to {target} (size {expected_size})."
+        )
+    
     @property
     def T(self):
         return self.transpose()
@@ -242,10 +349,9 @@ class DynamicBackprojectionOperator:
     def __init__(self, parent):
         super(DynamicBackprojectionOperator, self).__init__()
         self.parent = parent
-        #self.shape = (parent.shape[1], parent.shape[0])
 
-    def __call__(self, projection):
-        return self.parent._bp(projection)
+    def __call__(self, projection, out=None):
+        return self.parent._bp(projection, out)
 
     def transpose(self):
         return self.parent

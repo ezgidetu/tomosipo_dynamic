@@ -23,10 +23,10 @@ def geometry_shape(geometry):
     g = geometry
 
     if tsd.geometry.is_timestackedvolume(g):
-        return g.volume_geometry.shape + (g.num_bins,)
+        return (g.num_bins,) + g.volume_geometry.shape
     elif tsd.geometry.is_scan(g):
         pg = next(iter(g.projection_geometries.values()))
-        return (g.det_shape[0], pg.shape[0], g.det_shape[1], g.num_bins)     
+        return (g.num_bins, g.det_shape[0], pg.shape[0], g.det_shape[1])     
     else:
         raise ValueError(
             f"Geometry '{type(geometry)}' is not supported. Cannot determine if time_stacked_volume or scan geometry."
