@@ -1,4 +1,6 @@
 tomosipo_dynamic.egg-info/
 ./MotionOperator_old.py
+./examples_old
 tomosipo_dynamic/MotionOperator_old.py
 tomosipo_dynamic/geometry/scan_old.py
+tomosipo_dynamic/DynamicOperator_wJointOp.py
