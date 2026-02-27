@@ -81,11 +81,6 @@ class TorchLink(DynamicLink):
             link = astra.data3d.GPULink(self._data.data_ptr(), x, y, z, pitch)
             return link
         else:
-            # The torch tensor may be part of the computation
-            # graph. It must be detached to obtain a numpy
-            # array. We assume that this function will only be
-            # called to feed the data into Astra, which should not
-            # modify it. So this should be fine.
             return self._data.detach().numpy()
 
     @property

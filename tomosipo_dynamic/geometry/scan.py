@@ -378,7 +378,7 @@ class ScanGeometry:
         ts = self.timestamps
         return float(ts[int(np.clip(idx, 0, ts.size - 1))])
 
-    # Existing getters
+    # getters
     @property
     def source_angles(self) -> Union[float, List[float]]:
         if isinstance(self._source_angles, list):

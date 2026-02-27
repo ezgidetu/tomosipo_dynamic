@@ -93,7 +93,7 @@ class DynamicData:
 
     @property
     def shape(self):
-        # Materialized data shape implied by geometry (no materialization performed)
+        # Materialized data shape implied by geometry
         return geometry_shape(self.geometry)
 
     def materialize(self, *, copy=True, dtype=None, progress=False, device=None):
