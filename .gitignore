@@ -1,7 +1,6 @@
 tomosipo_dynamic.egg-info/
 MotionOperator_old.py
-examples_old/
-examples/
+archive/
 tomosipo_dynamic/__pycache__/
 tomosipo_dynamic/MotionOperator_old.py
 tomosipo_dynamic/geometry/scan_old.py

@@ -2,7 +2,6 @@ from . import dynamic_base
 from . import numpy
 
 from .dynamic_base import (
-    are_compatible,
     geometry_shape,
 )
 

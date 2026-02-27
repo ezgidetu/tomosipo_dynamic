@@ -1,25 +1,8 @@
-"""This module adds support for torch arrays as astra.data3d backends
+"""TorchLink: DynamicLink backend for PyTorch tensors.
 
-This module is not automatically imported by tomosipo, you must import
-it manually as follows:
-
->>> import tomosipo as ts
->>> import tomosipo.torch_support
-
-Now, you may use torch tensors as you would numpy arrays:
-
->>> vg = ts.volume(shape=(10, 10, 10))
->>> pg = ts.parallel(angles=10, shape=10)
->>> A = ts.operator(vg, pg)
->>> x = torch.zeros(A.domain_shape)
->>> A(x).shape == A.range_shape
-True
-
-You can also directly apply the tomographic operator to data on the
-GPU:
-
->>> A(x.cuda()).is_cuda
-True
+Wraps a stacked (K, ...) torch.Tensor so that DynamicOperator can
+extract per-bin views and allocate output buffers without copying data.
+GPU tensors are exposed to ASTRA via GPULink (CUDA pointer + pitch).
 """
 import astra
 from .dynamic_base import DynamicLink, backends
@@ -157,17 +140,8 @@ class TorchLink(DynamicLink):
     ###########################################################################
     #                            New data creation                            #
     ###########################################################################
-    def new_zeros(self, shape, num_partition):
-        return TorchLink(shape, self._data.new_zeros(shape), num_partition)
-
-    def new_full(self, shape, value, num_partition):
-        return TorchLink(shape, self._data.new_full(shape, value), num_partition)
-
     def new_empty(self, shape, num_partition):
         return TorchLink(shape, self._data.new_empty(shape), num_partition)
-
-    def clone(self):
-        return TorchLink(self._data.shape, self._data.clone(), self._num_partition)
 
 
 # When the torch module is mock imported by the Sphinx documentation system, do

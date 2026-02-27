@@ -1,8 +1,6 @@
 from contextlib import contextmanager
-import warnings
 import tomosipo_dynamic as tsd
-from tomosipo.links.base import Link  
-
+from tomosipo.links.base import Link
 
 
 backends = [
@@ -13,7 +11,7 @@ backends = [
 
 def dynamic_link(geometry, arr):
     shape = geometry_shape(geometry)
-    
+
     for backend in backends:
         if backend.__accepts__(arr):
             return backend(shape, arr, geometry.num_bins)
@@ -26,30 +24,13 @@ def geometry_shape(geometry):
         return (g.num_bins,) + g.volume_geometry.shape
     elif tsd.geometry.is_scan(g):
         pg = next(iter(g.projection_geometries.values()))
-        return (g.num_bins, g.det_shape[0], pg.shape[0], g.det_shape[1])     
+        return (g.num_bins, g.det_shape[0], pg.shape[0], g.det_shape[1])
     else:
         raise ValueError(
             f"Geometry '{type(geometry)}' is not supported. Cannot determine if time_stacked_volume or scan geometry."
         )
 
-def are_compatible(link_a, link_b):
-    a_compat_with_b = link_a.__compatible_with__(link_b)
-    if a_compat_with_b is True:
-        return True
-    elif a_compat_with_b == NotImplemented:
-        b_compat_with_a = link_b.__compatible_with__(link_a)
-        if b_compat_with_a is True:
-            return True
-        elif b_compat_with_a == NotImplemented:
-            warnings.warn(
-                f"Cannot determine if link of type {type(link_a)} is compatible with {type(link_b)}. "
-                "Continuing anyway."
-            )
-        else:
-            return False
-    else:
-        return False
-    
+
 class DynamicLink(Link):
     """Base class for dynamic (time-dependent) link types"""
 
@@ -99,25 +80,6 @@ class DynamicLink(Link):
         return self._num_partition
     
     ###########################################################################
-    #                            Indexing support                             #
-    ###########################################################################
-    '''
-    def __getitem__(self, index):
-        if not (0 <= index < self._num_partition):
-            raise IndexError("Index out of range")
-
-        return self._create_partition_view(index)
-
-    def _create_partition_view(self, index: int):
-        new = self.__class__.__new__(self.__class__)
-        new.__dict__.update(self.__dict__)
-        new._partition_offset = index
-        new._num_partition = 1
-        new._shape = self.shape[:-1]  
-        new._view_mode = True         
-        return new
-    '''
-    ###########################################################################
     #                             Context manager                             #
     ###########################################################################
     @contextmanager
@@ -128,15 +90,6 @@ class DynamicLink(Link):
     ###########################################################################
     #                            New data creation                            #
     ###########################################################################
-    def new_zeros(self, shape, num_partition):
-        raise NotImplementedError()
-
-    def new_full(self, shape, value, num_partition):
-        raise NotImplementedError()
-
     def new_empty(self, shape, num_partition):
-        raise NotImplementedError()
-
-    def clone(self):
         raise NotImplementedError()
 

@@ -1,4 +1,5 @@
 # tomosipo_dynamic/dynamic_data.py
+import warnings
 import numpy as np
 import tomosipo as ts
 from typing import Optional, Callable, Any
@@ -14,7 +15,6 @@ try:
 except Exception:
     torch = None
     _HAS_TORCH = False
-
 
 def is_dynamic_data(x):
     return isinstance(x, DynamicData)
@@ -34,10 +34,15 @@ class DynamicData:
     """
     Streaming, on-the-fly dynamic data container.
 
-    - No caching of per-time ts.Data or frames (unless you provided initial_value,
-      which is treated as immutable, pre-materialized frames).
-    - y_dyn[t] == y_dyn.frame_at(t)
-    - No get_data(), no to_astra(), no clear() side-effects.
+    Two modes:
+      - ``frame_fn`` mode  : a callable ``frame_fn(t) -> array`` is invoked on
+        demand.  No frames are cached.  The callable may return a shared buffer
+        (as ``DynamicOperator`` does), so callers must clone before the next
+        ``frame_at`` call if they need to retain the data.
+      - ``initial_value`` mode : a pre-materialized array or scalar is split
+        into per-frame slices along ``time_axis`` and stored in a list.
+
+    ``y_dyn[t]`` is equivalent to ``y_dyn.frame_at(t)``.
     """
 
     def __init__(self, geometry,
@@ -52,8 +57,16 @@ class DynamicData:
         except Exception as e:
             raise ValueError("geometry must expose a valid `num_bins` integer.") from e
 
+        # Exactly one of {initial_value, frame_fn} must be provided.
         if (initial_value is None) == (frame_fn is None):
-            raise ValueError("Provide exactly one of {initial_value, frame_fn}.")
+            raise ValueError("Provide exactly one of 'initial_value' or 'frame_fn'.")
+
+        # time_axis is only meaningful with initial_value.
+        if frame_fn is not None and time_axis != -1:
+            raise ValueError(
+                "'time_axis' has no effect when 'frame_fn' is provided; "
+                "omit it or pass time_axis=-1."
+            )
 
         self._frames = None     # list of arrays if initial_value is provided
         self._frame_fn = None   # callable(i) -> array if provided
@@ -81,36 +94,56 @@ class DynamicData:
     @property
     def shape(self):
         # Materialized data shape implied by geometry (no materialization performed)
-        from tomosipo_dynamic.links.dynamic_base import geometry_shape        
         return geometry_shape(self.geometry)
 
     def materialize(self, *, copy=True, dtype=None, progress=False, device=None):
+        # Warn when copy=False is used with a streaming frame_fn: frame_at() may
+        # return a shared buffer that is overwritten on the next call, so the
+        # accumulated list would contain K references to the last frame's data.
+        if not copy and self._frame_fn is not None:
+            warnings.warn(
+                "materialize(copy=False) with a streaming frame_fn is unsafe: "
+                "frame_at() may reuse a shared buffer, causing all collected "
+                "frames to reflect the last frame's data. Use copy=True (default).",
+                stacklevel=2,
+            )
+
+        target_device = "cpu" if device is None else device
+
         out = []
         for t in range(self._T):
-            f = self.frame_at(t)
-            if _HAS_TORCH and isinstance(f, torch.Tensor):
-                if device is not None:
-                    f = f.to(device)
-                if copy:
-                    f = f.clone()
-                if dtype is not None:
-                    f = f.to(dtype=getattr(torch, np.dtype(dtype).name))
-                out.append(f)
-            else:
-                arr = np.asarray(f)
-                if copy:
-                    arr = arr.copy()
-                if dtype is not None and arr.dtype != dtype:
-                    arr = arr.astype(dtype, copy=False)
-                out.append(arr)
             if progress:
                 print(f"Materializing... ({t+1}/{self._T})")
+            f = self.frame_at(t)
+
+            if _HAS_TORCH and isinstance(f, torch.Tensor):
+                if target_device == "cpu":
+                    f = f.detach().cpu()
+                else:
+                    f = f.detach().to(target_device)
+
+                if dtype is not None:
+                    torch_dtype = getattr(torch, np.dtype(dtype).name)
+                    f = f.to(dtype=torch_dtype)
+
+                if copy:
+                    f = f.clone()
+
+                out.append(f)
+
+            else:
+                arr = np.asarray(f)
+                if dtype is not None and arr.dtype != dtype:
+                    arr = arr.astype(dtype, copy=False)
+                if copy:
+                    arr = arr.copy()
+                out.append(arr)
 
         if _HAS_TORCH and any(isinstance(x, torch.Tensor) for x in out):
             return torch.stack(out, dim=0)
         else:
             return np.stack(out, axis=0)
-    
+
     def materialize_slice_stack(self, axis: str, index: int, *,
                                 t_start=0, t_stop=None, t_step=1,
                                 copy=True, normalize=False, dtype=None, device=None):
@@ -121,7 +154,8 @@ class DynamicData:
         }
         ax = axmap.get(axis.lower())
         if ax is None:
-            raise ValueError("axis ∈ {'y','view','views','angle','x','col','det_col','z','row','det_row'}")
+            raise ValueError("axis must be one of: 'y','view','views','angle',"
+                             " 'x','col','det_col', 'z','row','det_row'")
 
         T = len(self)
         t_stop = T if t_stop is None else min(t_stop, T)
@@ -142,33 +176,38 @@ class DynamicData:
 
         H, W = ((R, V) if ax == 2 else (R, C) if ax == 1 else (V, C))
 
-        is_torch = _HAS_TORCH and isinstance(f0, torch.Tensor)
-        if is_torch:
-            stack = []
-        else:
-            stack = np.empty((len(times), H, W), dtype=(dtype or f0.dtype))
-
         def slc(a):
             return (a[:, :, index] if ax == 2 else a[:, index, :] if ax == 1 else a[index, :, :])
 
-        for k, t in enumerate(times):
-            s = self.frame_at(t)
-            if _HAS_TORCH and isinstance(s, torch.Tensor) and device is not None:
-                s = s.to(device)
-            s = slc(s)
-            if is_torch:
-                if copy:
-                    s = s.clone()
+        is_torch = _HAS_TORCH and isinstance(f0, torch.Tensor)
+
+        if is_torch:
+            # Pre-allocate output tensor
+            torch_dtype = (getattr(torch, np.dtype(dtype).name)
+                           if dtype is not None else f0.dtype)
+            target = torch.device(device) if device is not None else f0.device
+            stack = torch.empty((len(times), H, W), dtype=torch_dtype, device=target)
+
+            for k, t in enumerate(times):
+                s = self.frame_at(t)
+                if device is not None:
+                    s = s.to(device)
+                s = slc(s)
                 if normalize:
                     mn = float(s.min())
                     mx = float(s.max())
                     s = (s - mn) / (mx - mn + 1e-12)
-                    if dtype is not None:
-                        s = s.to(dtype=getattr(torch, np.dtype(dtype).name))
-                elif dtype is not None:
-                    s = s.to(dtype=getattr(torch, np.dtype(dtype).name))
-                stack.append(s)
-            else:
+                # Assignment into pre-allocated slice always copies, regardless of `copy`.
+                stack[k] = s.to(dtype=torch_dtype)
+
+            return stack
+
+        else:
+            stack = np.empty((len(times), H, W), dtype=(dtype or f0.dtype))
+
+            for k, t in enumerate(times):
+                s = self.frame_at(t)
+                s = slc(s)
                 if copy:
                     s = s.copy()
                 if normalize:
@@ -180,9 +219,7 @@ class DynamicData:
                     s = s.astype(dtype, copy=False)
                 stack[k, ...] = s
 
-        if is_torch:
-            return torch.stack(stack, dim=0)
-        return stack
+            return stack
 
     def frame_at(self, t: int) -> Any:
         if self._frames is not None:
@@ -211,10 +248,19 @@ class DynamicData:
     def timestamps(self):
         return getattr(self.geometry, "timestamps", None)
 
+
 def _as_numpy(x: Any) -> np.ndarray:
     if _HAS_TORCH and isinstance(x, torch.Tensor):
+        if x.is_cuda:
+            warnings.warn(
+                "DynamicData received a CUDA tensor as initial_value; "
+                "it will be moved to CPU and stored as a numpy array. "
+                "Use frame_fn for GPU-resident streaming data.",
+                stacklevel=3,
+            )
         return x.detach().cpu().numpy()
     return np.asarray(x)
+
 
 def _filled_like_geom(geom, value: float) -> np.ndarray:
     tmp = ts.link(geom, None)

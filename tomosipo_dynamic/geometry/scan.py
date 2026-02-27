@@ -7,6 +7,24 @@ from typing import Union, Optional, Dict, List, Tuple
 
 ANGULAR_RANGE = 2*np.pi
 
+
+def _normalize_pg_type(pg_type: str) -> str:
+    """Normalize a geometry type string to lowercase base form.
+
+    Strips any trailing ``_vec`` or ``3d_vec`` suffix so callers can pass
+    ``'Cone'``, ``'cone_vec'``, ``'parallel_vec'``, etc. and always get
+    the canonical lowercase base (``'cone'``, ``'parallel'``, …).
+    ``__getitem__`` appends the ASTRA-required suffix when building the
+    projection geometry.
+    """
+    pg = pg_type.lower()
+    if pg.endswith('3d_vec'):
+        pg = pg[:-len('3d_vec')]
+    elif pg.endswith('_vec'):
+        pg = pg[:-len('_vec')]
+    return pg
+
+
 def is_scan(g):
     return isinstance(g, ScanGeometry)
 
@@ -32,6 +50,8 @@ def scan(
         raise TypeError("source_angles must be a float or a list of floats.")
     if isinstance(source_angles, (int, float)):
         source_angles = [source_angles]
+
+    pg_type = _normalize_pg_type(pg_type)
 
     if timestamps is not None:
         timestamps = np.asarray(timestamps, dtype=float)
@@ -72,7 +92,7 @@ def scan(
 
 def scan_vec(
     *,
-    pg_type: str = 'parallel_vec',
+    pg_type: str = 'parallel',
     det_shape: Union[int, Tuple[int], Tuple[int, int]],
     pg_vectors: np.ndarray,
     t0: float = 0.0,
@@ -161,7 +181,7 @@ class ScanGeometry:
         obj._is_rotational = None
         obj._num_time_intervals = int(pg_vectors.shape[0])
         obj._angular_increment = None
-        obj._pg_type = pg_type
+        obj._pg_type = _normalize_pg_type(pg_type)
         obj._det_shape = det_shape
         obj._det_size = None
         obj._pg_params = {}
@@ -288,8 +308,37 @@ class ScanGeometry:
                 pg_type_astra_str = self.pg_type + "_vec"
             proj_geom = from_astra(astra.create_proj_geom(pg_type_astra_str, *self.det_shape, self._projection_geometries[index]))
             return proj_geom
+        
         elif isinstance(index, slice):
-            raise NotImplementedError()
+            start, stop, step = index.indices(self._num_bins)
+            if step != 1:
+                raise NotImplementedError("Step slicing not supported")
+            
+            sliced = self.__class__.__new__(self.__class__)
+            
+            for attr in vars(self):
+                setattr(sliced, attr, getattr(self, attr))
+            
+            sliced._projection_geometries = {i: self._projection_geometries[start + i] 
+                                            for i in range(stop - start)}
+            sliced._num_bins = stop - start
+            
+            start_time_idx = start * self._bin_size
+            sliced._num_time_intervals = (stop - start) * self._bin_size
+            
+            if self._timestamps is not None:
+                end_time_idx = min(stop * self._bin_size, len(self._timestamps))
+                sliced._timestamps = self._timestamps[start_time_idx:end_time_idx].copy()
+                sliced._t0 = float(sliced._timestamps[0]) if sliced._timestamps.size > 0 else self._t0
+            else:
+                sliced._t0 = self._t0 + start_time_idx * (self._dt or 0)
+            
+            if self._projection_angles is not None:
+                end_time_idx = min(start_time_idx + sliced._num_time_intervals, self._num_time_intervals)
+                sliced._projection_angles = {i: self._projection_angles[start_time_idx + i]
+                                            for i in range(end_time_idx - start_time_idx)}            
+            return sliced
+        
         raise TypeError("Index must be an integer or a slice.")
 
     # Time helpers
