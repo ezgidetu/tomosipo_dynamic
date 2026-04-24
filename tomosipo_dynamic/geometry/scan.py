@@ -32,7 +32,7 @@ def scan(
     *,
     source_angles: Union[float, List[float]] = 0.0,
     is_rotational: bool = True,
-    num_time_intervals: int = None,
+    num_projections: int = None,
     angular_increment: Optional[float] = None,
     pg_type: str = 'parallel',
     det_shape: Optional[Union[int, Tuple[int], Tuple[int, int]]] = 1,
@@ -40,7 +40,6 @@ def scan(
     pg_params: Optional[Dict] = None,
     t0: float = 0.0,
     dt: Optional[float] = None,
-    duration: Optional[float] = None,
     timestamps: Optional[Union[List[float], np.ndarray]] = None,
 ):
     if not (
@@ -57,12 +56,12 @@ def scan(
         timestamps = np.asarray(timestamps, dtype=float)
         if timestamps.ndim != 1:
             raise ValueError("timestamps must be a 1D array.")
-        if num_time_intervals is not None and len(timestamps) != num_time_intervals:
-            raise ValueError("len(timestamps) must equal num_time_intervals.")
-        num_time_intervals = len(timestamps)
+        if num_projections is not None and len(timestamps) != num_projections:
+            raise ValueError("len(timestamps) must equal num_projections.")
+        num_projections = len(timestamps)
 
-    if num_time_intervals is None:
-        num_time_intervals = int(np.rad2deg(ANGULAR_RANGE))
+    if num_projections is None:
+        num_projections = int(np.rad2deg(ANGULAR_RANGE))
 
     if angular_increment is not None and not is_rotational:
         if angular_increment != 0:
@@ -78,7 +77,7 @@ def scan(
     return ScanGeometry(
         source_angles=source_angles,
         is_rotational=is_rotational,
-        num_time_intervals=num_time_intervals,
+        num_projections=num_projections,
         angular_increment=angular_increment,
         pg_type=pg_type,
         det_shape=det_shape,
@@ -86,7 +85,6 @@ def scan(
         pg_params=pg_params,
         t0=t0,
         dt=dt,
-        duration=duration,
         timestamps=timestamps,
     )
 
@@ -97,7 +95,6 @@ def scan_vec(
     pg_vectors: np.ndarray,
     t0: float = 0.0,
     dt: Optional[float] = None,
-    duration: Optional[float] = None,
     timestamps: Optional[Union[List[float], np.ndarray]] = None,
 ):
     if pg_vectors is None:
@@ -110,7 +107,6 @@ def scan_vec(
         det_shape=det_shape,
         t0=t0,
         dt=dt,
-        duration=duration,
         timestamps=timestamps,
     )
 
@@ -119,7 +115,7 @@ class ScanGeometry:
         self,
         source_angles=0.0,
         is_rotational=True,
-        num_time_intervals=None,
+        num_projections=None,
         angular_increment=None,
         pg_type='parallel',
         pg_params=None,
@@ -127,91 +123,66 @@ class ScanGeometry:
         det_size=None,
         t0: float = 0.0,
         dt: Optional[float] = None,
-        duration: Optional[float] = None,
         timestamps: Optional[Union[List[float], np.ndarray]] = None,
     ):
         self._source_angles = source_angles
         self._num_sources = len(source_angles)
         self._is_rotational = is_rotational
-        self._num_time_intervals = int(num_time_intervals)
+        self._num_projections = int(num_projections)
         self._angular_increment = angular_increment
         self._pg_type = pg_type
         self._det_shape = det_shape
         self._det_size = det_size
         self._pg_params = pg_params or {}
-        self._pg_vectors = None
 
-        self._t0 = float(t0)
         if timestamps is not None:
             ts_arr = np.asarray(timestamps, dtype=float)
-            if ts_arr.size != self._num_time_intervals:
-                raise ValueError("timestamps length must equal num_time_intervals.")
+            if ts_arr.size != self._num_projections:
+                raise ValueError("timestamps length must equal num_projections.")
             self._timestamps = ts_arr
+            self._t0 = float(ts_arr[0]) if ts_arr.size > 0 else float(t0)
             self._dt = None
-            self._duration = float(ts_arr[-1] - ts_arr[0]) if ts_arr.size > 1 else 0.0
         else:
-            if dt is None and duration is None:
-                self._dt = 1.0
-                self._duration = self._dt * (self._num_time_intervals - 1) if self._num_time_intervals > 1 else 0.0
-            elif dt is None:
-                self._duration = float(duration)
-                self._dt = (self._duration / (self._num_time_intervals - 1)) if self._num_time_intervals > 1 else 0.0
-            elif duration is None:
-                self._dt = float(dt)
-                self._duration = self._dt * (self._num_time_intervals - 1) if self._num_time_intervals > 1 else 0.0
-            else:
-                self._dt = float(dt)
-                self._duration = float(duration)
             self._timestamps = None
+            self._t0 = float(t0)
+            self._dt = float(dt) if dt is not None else 1.0
 
         self._bin_size = 1
-        self._num_bins = self._num_time_intervals
+        self._num_bins = self._num_projections
 
         self._projection_angles = self._generate_projection_angles()
         self._projection_geometries = self._generate_projection_geometries()
+        self._projection_angles = None
 
     @classmethod
     def from_vectors(cls, pg_vectors: np.ndarray, pg_type, det_shape,
                      t0: float = 0.0, dt: Optional[float] = None,
-                     duration: Optional[float] = None,
                      timestamps: Optional[Union[List[float], np.ndarray]] = None):
         obj = cls.__new__(cls)
         obj._source_angles = None
         obj._num_sources = None
         obj._is_rotational = None
-        obj._num_time_intervals = int(pg_vectors.shape[0])
+        obj._num_projections = int(pg_vectors.shape[0])
         obj._angular_increment = None
         obj._pg_type = _normalize_pg_type(pg_type)
         obj._det_shape = det_shape
         obj._det_size = None
         obj._pg_params = {}
-        obj._pg_vectors = pg_vectors
 
-        obj._t0 = float(t0)
         if timestamps is not None:
             ts_arr = np.asarray(timestamps, dtype=float)
-            if ts_arr.size != obj._num_time_intervals:
+            if ts_arr.size != obj._num_projections:
                 raise ValueError("timestamps length must equal number of vectors.")
             obj._timestamps = ts_arr
+            obj._t0 = float(ts_arr[0]) if ts_arr.size > 0 else float(t0)
             obj._dt = None
-            obj._duration = float(ts_arr[-1] - ts_arr[0]) if ts_arr.size > 1 else 0.0
         else:
-            if dt is None and duration is None:
-                obj._dt = 1.0
-                obj._duration = obj._dt * (obj._num_time_intervals - 1) if obj._num_time_intervals > 1 else 0.0
-            elif dt is None:
-                obj._duration = float(duration)
-                obj._dt = (obj._duration / (obj._num_time_intervals - 1)) if obj._num_time_intervals > 1 else 0.0
-            elif duration is None:
-                obj._dt = float(dt)
-                obj._duration = obj._dt * (obj._num_time_intervals - 1) if obj._num_time_intervals > 1 else 0.0
-            else:
-                obj._dt = float(dt)
-                obj._duration = float(duration)
             obj._timestamps = None
+            obj._t0 = float(t0)
+            obj._dt = float(dt) if dt is not None else 1.0
 
         obj._bin_size = 1
-        obj._num_bins = obj._num_time_intervals
+        obj._num_bins = obj._num_projections
         obj._projection_angles = None
         obj._projection_geometries = {0: pg_vectors}
         obj.rebin(obj._bin_size)
@@ -220,7 +191,7 @@ class ScanGeometry:
     def _generate_projection_angles(self):
         projection_angles = {}
         angular_inc = self._angular_increment or (ANGULAR_RANGE / 180)
-        for t in range(self._num_time_intervals):
+        for t in range(self._num_projections):
             angles_t = [((base_angle + t * angular_inc) % ANGULAR_RANGE, s_idx)
                         for s_idx, base_angle in enumerate(self._source_angles)]
             projection_angles[t] = angles_t
@@ -230,7 +201,7 @@ class ScanGeometry:
         projection_geometries = {}
         for i in range(self._num_bins):
             start = i * self._bin_size
-            end = min(start + self._bin_size, self._num_time_intervals)
+            end = min(start + self._bin_size, self._num_projections)
             angles_of_bin = [angle for t in range(start, end) for angle, _ in self._projection_angles[t]]
             if self._pg_type == 'parallel':
                 geometry = ts.parallel(angles=angles_of_bin, shape=self._det_shape, size=self._det_size)
@@ -246,35 +217,60 @@ class ScanGeometry:
             projection_geometries[i] = astra.geom_2vec(geometry.to_astra())['Vectors']
         return projection_geometries
 
-    def rebin(self, bin_size):
-        if bin_size <= 0:
-            raise ValueError("bin_size must be a positive integer.")
+    def rebin(self, bin_size=None, *, num_bins=None, interleaved=False):
         all_vectors = np.vstack([self._projection_geometries[i] for i in sorted(self._projection_geometries.keys())])
         total_projections = all_vectors.shape[0]
-        num_bins = (total_projections + bin_size - 1) // bin_size
+        if bin_size is not None and num_bins is not None:
+            raise ValueError("Specify either bin_size or num_bins, not both.")
+        if num_bins is not None:
+            if num_bins <= 0:
+                raise ValueError("num_bins must be a positive integer.")
+            bin_size = (total_projections + num_bins - 1) // num_bins
+        if bin_size is None:
+            raise ValueError("Specify either bin_size or num_bins.")
+        if bin_size <= 0:
+            raise ValueError("bin_size must be a positive integer.")
+        if interleaved and total_projections % bin_size != 0:
+            raise ValueError(
+                f"interleaved=True requires num_projections ({total_projections}) "
+                f"to be exactly divisible by bin_size ({bin_size})."
+            )
+        n_bins = total_projections // bin_size if interleaved else (total_projections + bin_size - 1) // bin_size
         new_geometries = {}
-        for i in range(num_bins):
-            start = i * bin_size
-            end = min((i + 1) * bin_size, total_projections)
-            new_geometries[i] = all_vectors[start:end]
+        for i in range(n_bins):
+            if interleaved:
+                new_geometries[i] = all_vectors[i::n_bins]
+            else:
+                start = i * bin_size
+                end = min((i + 1) * bin_size, total_projections)
+                new_geometries[i] = all_vectors[start:end]
         self._bin_size = bin_size
-        self._num_bins = num_bins
+        self._num_bins = n_bins
         self._projection_geometries = new_geometries
+        if bin_size > 1:
+            self._angular_increment = None
+        if self._timestamps is not None:
+            if interleaved:
+                self._timestamps = self._timestamps[:n_bins].copy()
+            else:
+                self._timestamps = self._timestamps[::bin_size][:n_bins].copy()
+            self._t0 = float(self._timestamps[0]) if self._timestamps.size > 0 else self._t0
+        elif self._dt is not None and not interleaved:
+            self._dt = self._dt * bin_size
 
     def unbin(self):
-        self._bin_size = 1
-        self._num_bins = self.num_time_intervals
         all_vectors = np.vstack([self._projection_geometries[i] for i in sorted(self._projection_geometries.keys())])
-        self._projection_geometries = {}
-        for i in range(self._num_bins):
-            self._projection_geometries[i] = all_vectors[i:i + 1]
+        total = all_vectors.shape[0]
+        self._bin_size = 1
+        self._num_bins = total
+        self._projection_geometries = {i: all_vectors[i:i + 1] for i in range(total)}
 
     def __repr__(self):
         lines = ["ScanGeometry("]
         lines.extend([
             f"  num_sources={self._num_sources},",
             f"  is_rotational={self._is_rotational},",
-            f"  num_time_intervals={self._num_time_intervals},",
+            f"  num_projections={self._num_projections},",
             f"  angular_increment={self._angular_increment},",
             f"  pg_type={self._pg_type!r},",
             f"  det_shape={self._det_shape},",
@@ -283,7 +279,7 @@ class ScanGeometry:
             f"  num_bins={self._num_bins},",
             f"  t0={self._t0},",
             f"  dt={self._dt},",
-            f"  duration={self._duration},",
+            f"  duration={self.duration},",
             f"  timestamps={'array' if self._timestamps is not None else None},",
         ])
         lines.append(")")
@@ -313,30 +309,36 @@ class ScanGeometry:
             start, stop, step = index.indices(self._num_bins)
             if step != 1:
                 raise NotImplementedError("Step slicing not supported")
-            
+
             sliced = self.__class__.__new__(self.__class__)
-            
-            for attr in vars(self):
-                setattr(sliced, attr, getattr(self, attr))
-            
-            sliced._projection_geometries = {i: self._projection_geometries[start + i] 
-                                            for i in range(stop - start)}
-            sliced._num_bins = stop - start
-            
-            start_time_idx = start * self._bin_size
-            sliced._num_time_intervals = (stop - start) * self._bin_size
-            
+
+            # fields inherited unchanged from parent
+            sliced._source_angles    = self._source_angles
+            sliced._num_sources      = self._num_sources
+            sliced._is_rotational    = self._is_rotational
+            sliced._angular_increment = self._angular_increment
+            sliced._pg_type          = self._pg_type
+            sliced._det_shape        = self._det_shape
+            sliced._det_size         = self._det_size
+            sliced._pg_params        = self._pg_params
+            sliced._bin_size         = self._bin_size
+
+            # fields updated for this slice
+            sliced._projection_geometries = {i: self._projection_geometries[start + i]
+                                             for i in range(stop - start)}
+            sliced._num_bins         = stop - start
+            sliced._num_projections  = (stop - start) * self._bin_size
+            sliced._projection_angles = None
+
             if self._timestamps is not None:
-                end_time_idx = min(stop * self._bin_size, len(self._timestamps))
-                sliced._timestamps = self._timestamps[start_time_idx:end_time_idx].copy()
+                sliced._timestamps = self._timestamps[start:stop].copy()
                 sliced._t0 = float(sliced._timestamps[0]) if sliced._timestamps.size > 0 else self._t0
+                sliced._dt = None
             else:
-                sliced._t0 = self._t0 + start_time_idx * (self._dt or 0)
-            
-            if self._projection_angles is not None:
-                end_time_idx = min(start_time_idx + sliced._num_time_intervals, self._num_time_intervals)
-                sliced._projection_angles = {i: self._projection_angles[start_time_idx + i]
-                                            for i in range(end_time_idx - start_time_idx)}            
+                sliced._timestamps = None
+                sliced._t0 = self._t0 + start * (self._dt or 0.0)
+                sliced._dt = self._dt
+
             return sliced
         
         raise TypeError("Index must be an integer or a slice.")
@@ -352,7 +354,11 @@ class ScanGeometry:
 
     @property
     def duration(self) -> float:
-        return self._duration
+        if self._timestamps is not None:
+            return float(self._timestamps[-1] - self._timestamps[0]) if self._timestamps.size > 1 else 0.0
+        if self._dt is None or self._num_bins <= 1:
+            return 0.0
+        return self._dt * (self._num_bins - 1)
 
     @property
     def timestamps(self) -> np.ndarray:
@@ -360,9 +366,7 @@ class ScanGeometry:
             return self._timestamps.copy()
         if self._num_bins <= 0:
             return np.asarray([], dtype=float)
-        if self._num_bins == 1:
-            return np.asarray([self._t0], dtype=float)
-        return self._t0 + np.arange(self._num_bins, dtype=float) * float(self._dt)
+        return self._t0 + np.arange(self._num_bins, dtype=float) * float(self._dt or 0.0)
 
     def time_to_index(self, t_sec: float) -> int:
         ts = self.timestamps
@@ -394,8 +398,8 @@ class ScanGeometry:
         return self._is_rotational
 
     @property
-    def num_time_intervals(self) -> int:
-        return self._num_time_intervals
+    def num_projections(self) -> int:
+        return self._num_projections
 
     @property
     def angular_increment(self) -> Optional[float]:
@@ -426,8 +430,8 @@ class ScanGeometry:
         return self._num_bins
 
     @property
-    def projection_angles(self) -> Dict:
-        return self._projection_angles.copy()
+    def projection_angles(self) -> None:
+        return None
 
     @property
     def projection_geometries(self) -> dict:

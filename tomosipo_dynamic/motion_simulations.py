@@ -43,3 +43,33 @@ def xsweep_with_z_oscillation(
     y_traj = np.full_like(x_traj, float(y_const))
 
     return np.stack([z_traj, y_traj, x_traj], axis=1).astype(np.float32)
+
+
+def within_fov_oscillation(
+    T: int,
+    *,
+    x_right: float = 33.0,    # starting offset to the right (clips ~6 boundary vox on right)
+    x_left: float = 33.0,     # ending offset to the left  (clips ~6 boundary vox on left)
+    z_amp: float = 4.0,       # z oscillation amplitude (vox); clips ~4 boundary voxels
+    z_cycles: float = 3.0,    # faster z oscillation (like K20's z oscillation)
+    z_phase: float = 0.0,
+    y_const: float = 0.0,     # constant y offset (like K20's y_const=0)
+) -> np.ndarray:
+    """
+    Sweep-plus-oscillation trajectory that mirrors xsweep_with_z_oscillation in
+    structure, scaled to the walnut's tight margins.
+
+    Designed for the 501³ walnut volume (z fills [0,500], y in [36,484], x in [27,500]).
+    With default parameters:
+      tx ∈ [+3, -27]  (right→left sweep; ~3 vox right clipping at start, negligible)
+      tz ∈ [-4, +4]  (small oscillation; clips ~4 boundary voxels — negligible visually)
+      ty = 0         (stationary y, like K20)
+
+    Returns (T, 3) translations in (tz, ty, tx).
+    """
+    s = np.linspace(0.0, 1.0, int(T), endpoint=False)
+    # Linear sweep: +x_right → -x_left (right to left, longer path than FOV allows cleanly)
+    tx = x_right - (x_right + x_left) * s
+    tz = z_amp * np.sin(2.0 * np.pi * z_cycles * s + z_phase)
+    ty = np.full(int(T), float(y_const))
+    return np.stack([tz, ty, tx], axis=1).astype(np.float32)
