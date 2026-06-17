@@ -402,3 +402,11 @@ class TomosipoOperator:
     @property
     def T(self):
         return _Adjoint(self._op)
+
+    @property
+    def range_shape(self):
+        return self._op.range_shape
+
+    @property
+    def domain_shape(self):
+        return self._op.domain_shape
