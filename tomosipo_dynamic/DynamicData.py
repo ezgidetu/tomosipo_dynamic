@@ -4,8 +4,6 @@ import numpy as np
 import tomosipo as ts
 from typing import Optional, Callable, Any
 
-from tomosipo_dynamic.geometry.scan import is_scan as tsd_is_scan
-from tomosipo_dynamic.geometry.time_stacked_volume import is_timestackedvolume as tsd_is_timestackedvolume
 from tomosipo_dynamic.links.dynamic_base import geometry_shape
 
 # torch is optional
@@ -144,109 +142,10 @@ class DynamicData:
         else:
             return np.stack(out, axis=0)
 
-    def materialize_slice_stack(self, axis: str, index: int, *,
-                                t_start=0, t_stop=None, t_step=1,
-                                copy=True, normalize=False, dtype=None, device=None):
-        axmap = {
-            **{k: 1 for k in ('y', 'view', 'views', 'angle')},
-            **{k: 2 for k in ('x', 'col', 'det_col')},
-            **{k: 0 for k in ('z', 'row', 'det_row')},
-        }
-        ax = axmap.get(axis.lower())
-        if ax is None:
-            raise ValueError("axis must be one of: 'y','view','views','angle',"
-                             " 'x','col','det_col', 'z','row','det_row'")
-
-        T = len(self)
-        t_stop = T if t_stop is None else min(t_stop, T)
-        times = range(t_start, t_stop, t_step)
-        if not times:
-            raise ValueError("Empty time range.")
-
-        f0 = self.frame_at(times.start)
-        if _HAS_TORCH and isinstance(f0, torch.Tensor) and device is not None:
-            f0 = f0.to(device)
-
-        if f0.ndim != 3:
-            raise ValueError(f"Per-frame must be 3D, got {f0.shape}.")
-        R, V, C = f0.shape
-        sizes = (R, V, C)
-        if not (0 <= index < sizes[ax]):
-            raise IndexError(f"index {index} out of bounds for axis {ax} (size {sizes[ax]})")
-
-        H, W = ((R, V) if ax == 2 else (R, C) if ax == 1 else (V, C))
-
-        def slc(a):
-            return (a[:, :, index] if ax == 2 else a[:, index, :] if ax == 1 else a[index, :, :])
-
-        is_torch = _HAS_TORCH and isinstance(f0, torch.Tensor)
-
-        if is_torch:
-            # Pre-allocate output tensor
-            torch_dtype = (getattr(torch, np.dtype(dtype).name)
-                           if dtype is not None else f0.dtype)
-            target = torch.device(device) if device is not None else f0.device
-            stack = torch.empty((len(times), H, W), dtype=torch_dtype, device=target)
-
-            for k, t in enumerate(times):
-                s = self.frame_at(t)
-                if device is not None:
-                    s = s.to(device)
-                s = slc(s)
-                if normalize:
-                    mn = float(s.min())
-                    mx = float(s.max())
-                    s = (s - mn) / (mx - mn + 1e-12)
-                # Assignment into pre-allocated slice always copies, regardless of `copy`.
-                stack[k] = s.to(dtype=torch_dtype)
-
-            return stack
-
-        else:
-            stack = np.empty((len(times), H, W), dtype=(dtype or f0.dtype))
-
-            for k, t in enumerate(times):
-                s = self.frame_at(t)
-                s = slc(s)
-                if copy:
-                    s = s.copy()
-                if normalize:
-                    mn, mx = float(np.nanmin(s)), float(np.nanmax(s))
-                    s = (s - mn) / (mx - mn + 1e-12)
-                    if dtype is None:
-                        s = s.astype(np.float32, copy=False)
-                elif dtype is not None:
-                    s = s.astype(dtype, copy=False)
-                stack[k, ...] = s
-
-            return stack
-
     def frame_at(self, t: int) -> Any:
         if self._frames is not None:
             return self._frames[t]
         return self._frame_fn(t)
-
-    def is_timestackedvolume(self):
-        return tsd_is_timestackedvolume(self.geometry)
-
-    def is_scan(self):
-        return tsd_is_scan(self.geometry)
-
-    @property
-    def t0(self):
-        return getattr(self.geometry, "t0", 0.0)
-
-    @property
-    def dt(self):
-        return getattr(self.geometry, "dt", None)
-
-    @property
-    def duration(self):
-        return getattr(self.geometry, "duration", None)
-
-    @property
-    def timestamps(self):
-        return getattr(self.geometry, "timestamps", None)
 
 
 def _as_numpy(x: Any) -> np.ndarray:

@@ -150,9 +150,8 @@ class ScanGeometry:
         self._bin_size = 1
         self._num_bins = self._num_projections
 
-        self._projection_angles = self._generate_projection_angles()
-        self._projection_geometries = self._generate_projection_geometries()
-        self._projection_angles = None
+        projection_angles = self._generate_projection_angles()
+        self._projection_geometries = self._generate_projection_geometries(projection_angles)
 
     @classmethod
     def from_vectors(cls, pg_vectors: np.ndarray, pg_type, det_shape,
@@ -183,26 +182,26 @@ class ScanGeometry:
 
         obj._bin_size = 1
         obj._num_bins = obj._num_projections
-        obj._projection_angles = None
         obj._projection_geometries = {0: pg_vectors}
         obj.rebin(obj._bin_size)
         return obj
 
     def _generate_projection_angles(self):
         projection_angles = {}
-        angular_inc = self._angular_increment or (ANGULAR_RANGE / 180)
+        angular_inc = (self._angular_increment if self._angular_increment is not None
+                       else ANGULAR_RANGE / 180)
         for t in range(self._num_projections):
             angles_t = [((base_angle + t * angular_inc) % ANGULAR_RANGE, s_idx)
                         for s_idx, base_angle in enumerate(self._source_angles)]
             projection_angles[t] = angles_t
         return projection_angles
 
-    def _generate_projection_geometries(self):
+    def _generate_projection_geometries(self, projection_angles):
         projection_geometries = {}
         for i in range(self._num_bins):
             start = i * self._bin_size
             end = min(start + self._bin_size, self._num_projections)
-            angles_of_bin = [angle for t in range(start, end) for angle, _ in self._projection_angles[t]]
+            angles_of_bin = [angle for t in range(start, end) for angle, _ in projection_angles[t]]
             if self._pg_type == 'parallel':
                 geometry = ts.parallel(angles=angles_of_bin, shape=self._det_shape, size=self._det_size)
             elif self._pg_type == 'cone':
@@ -328,7 +327,6 @@ class ScanGeometry:
                                              for i in range(stop - start)}
             sliced._num_bins         = stop - start
             sliced._num_projections  = (stop - start) * self._bin_size
-            sliced._projection_angles = None
 
             if self._timestamps is not None:
                 sliced._timestamps = self._timestamps[start:stop].copy()
@@ -428,10 +426,6 @@ class ScanGeometry:
     @property
     def num_bins(self) -> Optional[int]:
         return self._num_bins
-
-    @property
-    def projection_angles(self) -> None:
-        return None
 
     @property
     def projection_geometries(self) -> dict:

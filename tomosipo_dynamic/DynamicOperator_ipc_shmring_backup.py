@@ -1,5 +1,7 @@
+import os
 import torch
 import tomosipo
+import tomosipo.torch_support  # noqa: F401 — enables torch tensors through tomosipo ops
 import numpy as np
 import tomosipo_dynamic as tsd
 from tomosipo.astra import direct_fp, direct_bp
@@ -15,6 +17,99 @@ def _to_link(dynamic_geometry, x):
         return tsd.dynamic_link(dynamic_geometry, x)
 
 
+def _frame_worker_main(pkg_path, init_args, device,
+                       dom_name, dom_shape, rng_name, rng_shape, task_q, result_q):
+    """Persistent per-GPU worker for the ring-buffered multi-GPU engine.
+
+    Each worker is a separate PROCESS — independent ASTRA global state, required
+    because ASTRA 2.5's BP3D_CUDA and set_gpu_index are not thread-safe.  Workers
+    pull tasks ``(slot, frame, adjoint)`` from a SHARED queue (so any free worker
+    takes the next frame, giving automatic load balancing) and return ``(slot,
+    frame, err)``.  The shared-memory buffers hold only ``R`` slots (a few frames
+    in flight), not the whole movie, so an over-sized movie of any length streams
+    through a bounded host footprint.
+
+    Per frame the worker tries the fast zero-copy GPULink path and, if the frame
+    does not fit the GPU, falls back to ASTRA out-of-core tiling (sticky) — so an
+    over-sized frame is tiled on whichever GPU handles it (parallel tiling).
+    """
+    import sys
+    if pkg_path not in sys.path:
+        sys.path.insert(0, pkg_path)
+    import numpy as np
+    import torch
+    import astra
+    import tomosipo
+    from tomosipo.astra import direct_fp, direct_bp
+    from multiprocessing.shared_memory import SharedMemory
+    from tomosipo_dynamic.DynamicOperator import dynamicoperator
+
+    torch.cuda.set_device(device)
+    dev = torch.device(f'cuda:{device}')
+    astra.set_gpu_index([device])              # pin to this GPU (avoid 2.5 sub-FP)
+    A = dynamicoperator(**init_args, devices=[device])
+
+    dom_shm = SharedMemory(name=dom_name)
+    rng_shm = SharedMemory(name=rng_name)
+    dom = np.ndarray(dom_shape, dtype=np.float32, buffer=dom_shm.buf)   # (R, *volume)
+    rng = np.ndarray(rng_shape, dtype=np.float32, buffer=rng_shm.buf)   # (R, *proj)
+
+    cudart = torch.cuda.cudart()
+    pinned = False
+    try:
+        r1 = cudart.cudaHostRegister(dom.ctypes.data, dom.nbytes, 0)
+        r2 = cudart.cudaHostRegister(rng.ctypes.data, rng.nbytes, 0)
+        pinned = (int(r1) == 0 and int(r2) == 0)
+    except Exception:
+        pinned = False
+
+    tiling = False                             # sticky: set once a frame is too big
+    while True:
+        msg = task_q.get()
+        if msg is None:                        # shutdown
+            if pinned:
+                try:
+                    cudart.cudaHostUnregister(dom.ctypes.data)
+                    cudart.cudaHostUnregister(rng.ctypes.data)
+                except Exception:
+                    pass
+            break
+        r, t, adjoint = msg
+        err = None
+        try:
+            op = A._get_operator(t)
+            done = False
+            if not tiling:
+                try:                           # fast zero-copy GPULink (frame fits)
+                    if adjoint:
+                        x = torch.from_numpy(rng[r]).to(dev)
+                        o = torch.empty(op.domain_shape, device=dev, dtype=torch.float32)
+                        op._bp(x, o); torch.from_numpy(dom[r]).copy_(o)
+                    else:
+                        x = torch.from_numpy(dom[r]).to(dev)
+                        o = torch.empty(op.range_shape, device=dev, dtype=torch.float32)
+                        op._fp(x, o); torch.from_numpy(rng[r]).copy_(o)
+                    done = True
+                except torch.cuda.OutOfMemoryError:
+                    torch.cuda.empty_cache()
+                    tiling = True              # frame exceeds this GPU -> tile it
+            if not done:
+                # Out-of-core: ASTRA tiles the host frame in slabs on THIS GPU,
+                # writing straight into the slot's shared buffer.
+                vlink = tomosipo.link(A.time_stacked_volume_geometry[t],
+                                      torch.from_numpy(dom[r]))
+                plink = tomosipo.link(A.scan_geometry[t],
+                                      torch.from_numpy(rng[r]))
+                if adjoint:
+                    direct_bp(op.astra_projector, vlink, plink, additive=A.additive)
+                else:
+                    direct_fp(op.astra_projector, vlink, plink, additive=False)
+        except Exception as e:
+            err = f"{type(e).__name__}: {e}"
+            torch.cuda.empty_cache()
+        result_q.put((r, t, err))
+
+
 def dynamicoperator(time_stacked_volume_geometry,
                     scan_geometry,
                     voxel_supersampling=1,
@@ -25,11 +120,12 @@ def dynamicoperator(time_stacked_volume_geometry,
     Create dynamic tomographic operator as a block of tomographic operators.
 
     devices: int, list of ints, or None.
-        Specifies which CUDA device(s) to use.
-        None or a single int → single-GPU mode.
-        A list of ints → multi-GPU mode: frames are round-robin assigned to
-        devices and executed in parallel via worker processes managed by
-        TSDAlgorithm.update_batch.
+        Which CUDA device(s) to use.  None or a single int → single-GPU (frames
+        that fit run zero-copy; a host-resident frame larger than the GPU streams
+        out of core via ASTRA tiling).  A list of ints → standalone inter-frame
+        multi-GPU: whole frames are distributed across the GPUs, one persistent
+        worker process per device.  The list is also read as metadata by the
+        frame-parallel engine in ``tsd_algorithms``.
     """
     if time_stacked_volume_geometry.num_bins != scan_geometry.num_bins:
         raise ValueError("Volume geometry num_bins does not match scan geometry num_bins.")
@@ -75,9 +171,6 @@ class DynamicOperator:
 
         self._device = torch.device(f'cuda:{self._devices[0]}')
 
-        # _pool kept as None for backward compat; multi-GPU dispatch is in algo.py
-        self._pool = None
-
         self._transpose = DynamicBackprojectionOperator(self)
 
     def get_init_args(self):
@@ -116,18 +209,12 @@ class DynamicOperator:
                 self.astra_compat_operators[i] = self._create_single_operator(i)
         return self.astra_compat_operators[i]
 
-    @staticmethod
-    def _to_pinned_float32(x):
-        """Convert x to a pinned float32 CPU tensor for fast DMA H2D transfer."""
-        if isinstance(x, torch.Tensor):
-            if x.is_cuda:
-                return x  # already on GPU, caller moves to target device
-            t = x if x.dtype == torch.float32 else x.float()
-            return t if t.is_pinned() else t.pin_memory()
-        arr = np.asarray(x, dtype=np.float32)
-        return torch.as_tensor(arr).pin_memory()
-
     def _fp(self, volume, out=None):
+        # standalone multi-GPU: distribute whole frames over GPUs through the ring
+        # (tensor or streaming DynamicData input; frames pulled on demand).
+        if len(self._devices) > 1:
+            return self.stream(volume, adjoint=False, out=out)
+
         # --- single-GPU streaming path: lazy DynamicData output ---
         if is_dynamic_data(volume):
             dev = self._device
@@ -176,6 +263,10 @@ class DynamicOperator:
         return slink.data
 
     def _bp(self, projection, out=None):
+        # standalone multi-GPU: distribute whole frames over GPUs through the ring.
+        if len(self._devices) > 1:
+            return self.stream(projection, adjoint=True, out=out)
+
         # --- single-GPU streaming path: lazy DynamicData output ---
         if is_dynamic_data(projection):
             dev = self._device
@@ -225,6 +316,153 @@ class DynamicOperator:
 
         return tsvlink.data
 
+    # ------------------------------------------------------------------
+    # Standalone multi-GPU engine (devices=[list]).  Frames are streamed through
+    # a bounded RING of shared-memory slots (only a few frames in flight, not the
+    # whole movie), pulled by one persistent worker PROCESS per GPU from a shared
+    # work queue (which load-balances automatically).  Processes — not threads —
+    # are mandatory on ASTRA 2.5 (BP3D_CUDA / set_gpu_index are not thread-safe).
+    # Each worker uses the zero-copy GPULink path and falls back to out-of-core
+    # tiling for a frame too big for its GPU, so an over-sized movie of any length
+    # distributes and tiles within a host footprint bounded by the ring (which is
+    # sized to fit /dev/shm).
+    #
+    # (ASTRA-native intra-frame volume splitting is NOT used: it replicates the
+    # whole volume on every device, so it neither saves memory nor fits an
+    # over-sized frame, and is slower than out-of-core tiling.)
+    # ------------------------------------------------------------------
+
+    def _ensure_ring_pool(self):
+        pool = getattr(self, '_ring_pool', None)
+        if pool is not None:
+            return pool
+        import multiprocessing as mp
+        from multiprocessing.shared_memory import SharedMemory
+        ctx = mp.get_context('spawn')
+        pkg_path = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        init_args = self.get_init_args()
+        devices = self._devices
+        per = self._get_operator(0)
+        dshape = tuple(per.domain_shape)
+        rshape = tuple(per.range_shape)
+        frame_bytes = (int(np.prod(dshape)) + int(np.prod(rshape))) * 4
+        # Ring size: enough slots to keep every GPU busy, capped so the ring fits
+        # in /dev/shm (a few frames in flight, NOT the whole movie).
+        try:
+            st = os.statvfs('/dev/shm')
+            shm_free = st.f_bavail * st.f_frsize
+        except Exception:
+            shm_free = 8 * 1024 ** 3
+        R = max(1, min(2 * len(devices), self._num_bins,
+                       int(shm_free * 0.8 // frame_bytes)))
+        dom_shape = (R,) + dshape
+        rng_shape = (R,) + rshape
+        dom_shm = SharedMemory(create=True, size=int(np.prod(dom_shape)) * 4)
+        rng_shm = SharedMemory(create=True, size=int(np.prod(rng_shape)) * 4)
+        task_q, result_q = ctx.Queue(), ctx.Queue()   # shared by all workers
+        procs = []
+        for dev in devices:
+            p = ctx.Process(target=_frame_worker_main,
+                            args=(pkg_path, init_args, dev,
+                                  dom_shm.name, dom_shape, rng_shm.name, rng_shape,
+                                  task_q, result_q),
+                            daemon=True)
+            p.start()
+            procs.append(p)
+        pool = {'R': R, 'dom_shm': dom_shm, 'rng_shm': rng_shm,
+                'dom_shape': dom_shape, 'rng_shape': rng_shape,
+                'task_q': task_q, 'result_q': result_q, 'procs': procs}
+        self._ring_pool = pool
+        return pool
+
+    def _close_ring_pool(self):
+        pool = getattr(self, '_ring_pool', None)
+        if not pool:
+            return
+        for _ in pool['procs']:
+            try:
+                pool['task_q'].put(None)
+            except Exception:
+                pass
+        for p in pool['procs']:
+            p.join(timeout=2)
+            if p.is_alive():
+                p.terminate()
+        for key in ('dom_shm', 'rng_shm'):
+            try:
+                pool[key].close(); pool[key].unlink()
+            except Exception:
+                pass
+        self._ring_pool = None
+
+    def _frame_getter(self, data, adjoint):
+        """Return f(t) -> a host float32 numpy frame, from a tensor or DynamicData."""
+        if is_dynamic_data(data):
+            def f(t):
+                ft = data.frame_at(t)
+                return (ft.detach().cpu().numpy() if isinstance(ft, torch.Tensor)
+                        else np.asarray(ft, dtype=np.float32))
+            return f
+        data = (self._coerce_range_shape(data) if adjoint
+                else self._coerce_domain_shape(data))
+        arr = (data.detach().cpu().numpy() if isinstance(data, torch.Tensor)
+               else np.asarray(data, dtype=np.float32)).astype(np.float32, copy=False)
+        return lambda t: arr[t]
+
+    def stream(self, data, adjoint=False, sink=None, out=None):
+        """Project a whole movie across GPUs through the ring.  ``data`` is a
+        materialized tensor or a streaming DynamicData.  If ``sink`` is given it
+        is called ``sink(t, frame)`` per output frame (a view into a ring slot,
+        valid only until the next frame), and nothing is returned, so an over-
+        sized movie's output never has to be held; otherwise the full result is
+        collected and returned as a host tensor."""
+        pool = self._ensure_ring_pool()
+        R = pool['R']
+        dom = np.ndarray(pool['dom_shape'], dtype=np.float32, buffer=pool['dom_shm'].buf)
+        rng = np.ndarray(pool['rng_shape'], dtype=np.float32, buffer=pool['rng_shm'].buf)
+        in_ring = rng if adjoint else dom
+        out_ring = dom if adjoint else rng
+        T = self._num_bins
+        get = self._frame_getter(data, adjoint)
+
+        result = None
+        if sink is None:
+            per = self._get_operator(0)
+            oshape = per.domain_shape if adjoint else per.range_shape
+            result = torch.empty((T,) + tuple(oshape), dtype=torch.float32)
+
+            def sink(t, fr):
+                result[t] = torch.from_numpy(fr)
+
+        task_q, result_q = pool['task_q'], pool['result_q']
+        free = list(range(R))
+        nxt = 0
+        done = 0
+        while done < T:
+            while free and nxt < T:                   # keep the ring full
+                r = free.pop()
+                in_ring[r] = get(nxt)                  # write frame into the slot
+                task_q.put((r, nxt, adjoint))
+                nxt += 1
+            r, t, err = result_q.get()                 # a worker finished a slot
+            if err is not None:
+                raise RuntimeError(f"multi-GPU worker (frame {t}): {err}")
+            sink(t, out_ring[r])                        # consume before reusing slot
+            free.append(r)
+            done += 1
+
+        if result is None:
+            return None
+        if out is not None and isinstance(out, torch.Tensor):
+            out.copy_(result.to(out.device)); return out
+        return result
+
+    def __del__(self):
+        try:
+            self._close_ring_pool()
+        except Exception:
+            pass
+
     def __repr__(self):
         return (
             f"DynamicOperator("
@@ -242,10 +480,6 @@ class DynamicOperator:
     def device_for(self, t):
         """Return the CUDA device string assigned to frame t."""
         return f'cuda:{self._devices[t % len(self._devices)]}'
-
-    def map_frames_per_device(self, fn, frames):
-        """Sequential fallback — multi-GPU dispatch is handled by TSDAlgorithm."""
-        return {t: fn(t) for t in frames}
 
     def __getitem__(self, index: Union[int, slice, torch.Tensor]):
         if isinstance(index, torch.Tensor):
@@ -280,7 +514,6 @@ class DynamicOperator:
         sub_op.additive = self.additive
         sub_op._devices = self._devices
         sub_op._device  = self._device
-        sub_op._pool    = None
         sub_op._transpose = DynamicBackprojectionOperator(sub_op)
         return sub_op
 
@@ -402,3 +635,11 @@ class TomosipoOperator:
     @property
     def T(self):
         return _Adjoint(self._op)
+
+    @property
+    def range_shape(self):
+        return self._op.range_shape
+
+    @property
+    def domain_shape(self):
+        return self._op.domain_shape
