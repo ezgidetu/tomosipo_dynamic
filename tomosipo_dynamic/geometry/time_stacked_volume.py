@@ -95,6 +95,20 @@ class TimeStackedVolumeGeometry:
         raise TypeError("Index must be an integer or a slice.")
 
     
+    def rebin(self, num_bins: int):
+        """
+        Change the number of bins in place.
+
+        The base volume geometry is shared by every bin, so rebinning only
+        updates the bin count. Counterpart of ``ScanGeometry.rebin``.
+
+        Parameters
+        ----------
+        num_bins : int
+            The new number of bins in the dynamic sequence.
+        """
+        self.num_bins = num_bins
+
     def to_vec(self):
         """
         Converts the repeated volume geometry to a list of repeated volume vector geometries.

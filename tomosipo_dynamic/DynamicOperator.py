@@ -68,7 +68,6 @@ class DynamicOperator:
         self.voxel_supersampling = voxel_supersampling
         self.detector_supersampling = detector_supersampling
         self.additive = additive
-        self._num_bins = time_stacked_volume_geometry.num_bins
         self.astra_compat_operators = {}
 
         # Normalise device list
@@ -97,6 +96,20 @@ class DynamicOperator:
             'detector_supersampling': self.detector_supersampling,
             'additive': self.additive,
         }
+
+    def rebin(self, bin_size=None, *, num_bins=None, interleaved=False):
+        """Rebin the underlying scan geometry in place and keep the operator consistent.
+
+        Forwards to ``ScanGeometry.rebin`` (same signature), matches the volume
+        geometry's bin count to the new binning, and drops the cached per-frame
+        ASTRA projectors, which were built for the old angle grouping.
+
+        Note: the range shape changes with the binning, so projection data made
+        under the old binning must be regrouped accordingly by the caller.
+        """
+        self.scan_geometry.rebin(bin_size, num_bins=num_bins, interleaved=interleaved)
+        self.time_stacked_volume_geometry.rebin(self.scan_geometry.num_bins)
+        self.astra_compat_operators = {}
 
     def _create_single_operator(self, i):
         """Create the ASTRA projector for frame index i."""
@@ -161,7 +174,7 @@ class DynamicOperator:
 
         vlinks = []
         plinks = []
-        for i in range(self._num_bins):
+        for i in range(self.num_bins):
             xi_view = tsvlink.data[i, ...]
             yi_view = slink.data[i, ...]
             if isinstance(xi_view, torch.Tensor) and not xi_view.is_contiguous():
@@ -169,7 +182,7 @@ class DynamicOperator:
             vlinks.append(tomosipo.link(self.time_stacked_volume_geometry[i], xi_view))
             plinks.append(tomosipo.link(self.scan_geometry[i], yi_view))
 
-        for i in range(self._num_bins):
+        for i in range(self.num_bins):
             direct_fp(self._get_operator(i).astra_projector, vlinks[i], plinks[i], additive=False)
 
         return slink.data
@@ -209,11 +222,11 @@ class DynamicOperator:
         if out is not None:
             tsvlink = _to_link(self.time_stacked_volume_geometry, out)
         else:
-            tsvlink = slink.new_empty(self.domain_shape, self._num_bins)
+            tsvlink = slink.new_empty(self.domain_shape, self.num_bins)
 
         vlinks = []
         plinks = []
-        for i in range(self._num_bins):
+        for i in range(self.num_bins):
             yi = slink.data[i, ...]
             xi = tsvlink.data[i, ...]
             if isinstance(yi, torch.Tensor) and not yi.is_contiguous():
@@ -223,7 +236,7 @@ class DynamicOperator:
             plinks.append(tomosipo.link(self.scan_geometry[i], yi))
             vlinks.append(tomosipo.link(self.time_stacked_volume_geometry[i], xi))
 
-        for i in range(self._num_bins):
+        for i in range(self.num_bins):
             direct_bp(self._get_operator(i).astra_projector, vlinks[i], plinks[i], additive=self.additive)
 
         return tsvlink.data
@@ -261,7 +274,7 @@ class DynamicOperator:
         import threading
         import queue as _queue
 
-        T = self._num_bins
+        T = self.num_bins
         devices = self._devices
 
         # Pre-create every frame's projector here — lazy creation in the workers
@@ -505,7 +518,7 @@ class DynamicOperator:
     def __repr__(self):
         return (
             f"DynamicOperator("
-            f"num_bins={self._num_bins}, "
+            f"num_bins={self.num_bins}, "
             f"domain_shape={self.domain_shape}, "
             f"range_shape={self.range_shape})"
         )
@@ -540,7 +553,6 @@ class DynamicOperator:
     def _create_sub_operator(self, start, stop):
         """Create a sub-operator for bins [start:stop]."""
         sub_op = DynamicOperator.__new__(DynamicOperator)
-        sub_op._num_bins = stop - start
         sub_op.astra_compat_operators = {
             i: self.astra_compat_operators[start + i]
             for i in range(stop - start)
@@ -605,7 +617,7 @@ class DynamicOperator:
 
     @property
     def num_bins(self):
-        return self._num_bins
+        return self.time_stacked_volume_geometry.num_bins
 
 
 class DynamicBackprojectionOperator:
