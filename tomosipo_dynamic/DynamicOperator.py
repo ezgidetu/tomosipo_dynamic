@@ -26,6 +26,13 @@ def dynamicoperator(time_stacked_volume_geometry,
     """
     Create dynamic tomographic operator as a block of tomographic operators.
 
+    The output kind of ``A(X)`` / ``A.T(Y)`` follows the input kind and the
+    explicit ``out``/``callback`` arguments; the device count only changes the
+    schedule, never the return type: a torch tensor or numpy array comes back
+    as the same kind on the input's device, a DynamicData input yields a
+    DynamicData output, ``callback=fn`` pushes host frames via ``fn(t, frame)``
+    and returns None, and a provided ``out`` buffer is filled and returned.
+
     devices: int, list of ints, or None.
         Which CUDA device(s) to use.  None or a single int → single-GPU (frames
         that fit run zero-copy; a host-resident frame larger than the GPU streams
@@ -33,6 +40,11 @@ def dynamicoperator(time_stacked_volume_geometry,
         multi-GPU: whole frames are distributed across the GPUs, one worker
         thread per device (see ``stream``).  The list is also read as metadata by
         the frame-parallel engine in ``tsd_algorithms``.
+    additive: bool.
+        If True, results are accumulated into a caller-provided ``out`` buffer
+        instead of overwriting it.  Wherever no such buffer exists (fresh
+        allocation, streaming output, multi-GPU collection) the result equals
+        the non-additive result.
     """
     if time_stacked_volume_geometry.num_bins != scan_geometry.num_bins:
         raise ValueError("Volume geometry num_bins does not match scan geometry num_bins.")
@@ -97,7 +109,7 @@ class DynamicOperator:
             'additive': self.additive,
         }
 
-    def rebin(self, bin_size=None, *, num_bins=None, interleaved=False):
+    def rebin(self, bin_size=None, *, num_bins=None, interleaved=False, drop_last=False):
         """Rebin the underlying scan geometry in place and keep the operator consistent.
 
         Forwards to ``ScanGeometry.rebin`` (same signature), matches the volume
@@ -107,7 +119,8 @@ class DynamicOperator:
         Note: the range shape changes with the binning, so projection data made
         under the old binning must be regrouped accordingly by the caller.
         """
-        self.scan_geometry.rebin(bin_size, num_bins=num_bins, interleaved=interleaved)
+        self.scan_geometry.rebin(bin_size, num_bins=num_bins, interleaved=interleaved,
+                                 drop_last=drop_last)
         self.time_stacked_volume_geometry.rebin(self.scan_geometry.num_bins)
         self.astra_compat_operators = {}
 
@@ -134,36 +147,99 @@ class DynamicOperator:
                 self.astra_compat_operators[i] = self._create_single_operator(i)
         return self.astra_compat_operators[i]
 
-    def _fp(self, volume, out=None):
-        # standalone multi-GPU: distribute whole frames over GPUs, one thread per
-        # device (tensor or streaming DynamicData input).
+    def _fp(self, volume, out=None, callback=None):
+        return self._apply(volume, adjoint=False, out=out, callback=callback)
+
+    def _bp(self, projection, out=None, callback=None):
+        return self._apply(projection, adjoint=True, out=out, callback=callback)
+
+    def _apply(self, data, adjoint, out=None, callback=None):
+        """Kind-stable dispatch: the output kind follows the input kind and the
+        explicit out/callback arguments; the device count only changes scheduling.
+
+          callback given  -> None (host frames pushed to callback(t, frame))
+          out given       -> out, filled
+          DynamicData in  -> DynamicData out
+          tensor/array in -> same kind out, on the input's device
+        """
+        if callback is not None and out is not None:
+            raise ValueError("Pass either 'callback' or 'out', not both.")
+        out_geom = self.time_stacked_volume_geometry if adjoint else self.scan_geometry
+
         if len(self._devices) > 1:
-            return self.stream(volume, adjoint=False, out=out)
+            res = self.stream(data, adjoint=adjoint, out=out, callback=callback)
+            if callback is not None or out is not None:
+                return res            # None, or the filled out buffer
+            # deliver in the input's kind (stream collects a host tensor)
+            if is_dynamic_data(data):
+                return tsd.dynamic_data(out_geom, frame_fn=lambda t: res[t])
+            if isinstance(data, np.ndarray):
+                return res.numpy()
+            if isinstance(data, torch.Tensor) and data.is_cuda:
+                return res.to(data.device)
+            return res
 
-        # --- single-GPU streaming path: lazy DynamicData output ---
-        if is_dynamic_data(volume):
-            dev = self._device
-            per_frame_domain_shape = self._get_operator(0).domain_shape
-            per_frame_range_shape  = self._get_operator(0).range_shape
+        # --- single-GPU ---
+        if callback is not None:
+            frame_fn = self._single_gpu_frames(data, adjoint)
+            for t in range(self.num_bins):
+                callback(t, frame_fn(t).detach().cpu())
+            return None
 
-            vol_in   = None
-            proj_out = torch.empty(per_frame_range_shape, device=dev, dtype=torch.float32)
+        if is_dynamic_data(data):
+            frame_fn = self._single_gpu_frames(data, adjoint)
+            if out is not None:
+                for t in range(self.num_bins):
+                    fr = frame_fn(t)
+                    if isinstance(out, torch.Tensor):
+                        out[t].copy_(fr)
+                    else:
+                        out[t] = fr.detach().cpu().numpy()
+                return out
+            return tsd.dynamic_data(out_geom, frame_fn=frame_fn)
 
-            def fp_frame_fn(i):
-                nonlocal vol_in
-                x_i = volume.frame_at(i)
-                if not (isinstance(x_i, torch.Tensor) and x_i.is_cuda):
-                    if vol_in is None:
-                        vol_in = torch.empty(per_frame_domain_shape, device=dev, dtype=torch.float32)
-                    vol_in.copy_(x_i if isinstance(x_i, torch.Tensor)
-                                 else torch.as_tensor(np.array(x_i), dtype=torch.float32))
-                    x_i = vol_in
-                self._get_operator(i)._fp(x_i, proj_out)
-                return proj_out
+        return self._bp_materialized(data, out) if adjoint else self._fp_materialized(data, out)
 
-            return tsd.dynamic_data(self.scan_geometry, frame_fn=fp_frame_fn)
+    def _single_gpu_frames(self, data, adjoint):
+        """Return a frame_fn producing per-frame results on this operator's
+        device, for a materialized or DynamicData input.  The result buffer is
+        reused between frames, so callers must copy before the next call if
+        they need to retain a frame."""
+        dev = self._device
+        op0 = self._get_operator(0)
+        in_shape  = tuple(op0.range_shape  if adjoint else op0.domain_shape)
+        out_shape = tuple(op0.domain_shape if adjoint else op0.range_shape)
 
-        # --- materialized path ---
+        dyn = is_dynamic_data(data)
+        if not dyn:
+            data = self._coerce_range_shape(data) if adjoint else self._coerce_domain_shape(data)
+
+        staged  = None
+        out_buf = torch.empty(out_shape, device=dev, dtype=torch.float32)
+
+        def frame_fn(i):
+            nonlocal staged
+            f = data.frame_at(i) if dyn else data[i]
+            if not (isinstance(f, torch.Tensor) and f.is_cuda):
+                if staged is None:
+                    staged = torch.empty(in_shape, device=dev, dtype=torch.float32)
+                staged.copy_(f if isinstance(f, torch.Tensor)
+                             else torch.as_tensor(np.array(f), dtype=torch.float32))
+                f = staged
+            elif not f.is_contiguous():
+                f = f.contiguous()
+            if self.additive:
+                out_buf.zero_()   # per-frame ops add; don't accumulate across frames
+            op = self._get_operator(i)
+            if adjoint:
+                op._bp(f, out_buf)
+            else:
+                op._fp(f, out_buf)
+            return out_buf
+
+        return frame_fn
+
+    def _fp_materialized(self, volume, out=None):
         volume = self._coerce_domain_shape(volume)
         tsvlink = _to_link(self.time_stacked_volume_geometry, volume)
 
@@ -171,6 +247,8 @@ class DynamicOperator:
             slink = _to_link(self.scan_geometry, out)
         else:
             slink = tsvlink.new_empty(self.range_shape, self.num_bins)
+            if self.additive:
+                slink.data[:] = 0   # new_empty is uninitialized; add into zeros
 
         vlinks = []
         plinks = []
@@ -183,39 +261,11 @@ class DynamicOperator:
             plinks.append(tomosipo.link(self.scan_geometry[i], yi_view))
 
         for i in range(self.num_bins):
-            direct_fp(self._get_operator(i).astra_projector, vlinks[i], plinks[i], additive=False)
+            direct_fp(self._get_operator(i).astra_projector, vlinks[i], plinks[i], additive=self.additive)
 
         return slink.data
 
-    def _bp(self, projection, out=None):
-        # standalone multi-GPU: distribute whole frames over GPUs, one thread per device.
-        if len(self._devices) > 1:
-            return self.stream(projection, adjoint=True, out=out)
-
-        # --- single-GPU streaming path: lazy DynamicData output ---
-        if is_dynamic_data(projection):
-            dev = self._device
-            per_frame_domain_shape = self._get_operator(0).domain_shape
-            per_frame_range_shape  = self._get_operator(0).range_shape
-
-            proj_in = None
-            vol_out = torch.empty(per_frame_domain_shape, device=dev, dtype=torch.float32)
-
-            def bp_frame_fn(i):
-                nonlocal proj_in
-                y_i = projection.frame_at(i)
-                if not (isinstance(y_i, torch.Tensor) and y_i.is_cuda):
-                    if proj_in is None:
-                        proj_in = torch.empty(per_frame_range_shape, device=dev, dtype=torch.float32)
-                    proj_in.copy_(y_i if isinstance(y_i, torch.Tensor)
-                                  else torch.as_tensor(np.array(y_i), dtype=torch.float32))
-                    y_i = proj_in
-                self._get_operator(i)._bp(y_i, vol_out)
-                return vol_out
-
-            return tsd.dynamic_data(self.time_stacked_volume_geometry, frame_fn=bp_frame_fn)
-
-        # --- materialized path ---
+    def _bp_materialized(self, projection, out=None):
         projection = self._coerce_range_shape(projection)
         slink = _to_link(self.scan_geometry, projection)
 
@@ -223,6 +273,8 @@ class DynamicOperator:
             tsvlink = _to_link(self.time_stacked_volume_geometry, out)
         else:
             tsvlink = slink.new_empty(self.domain_shape, self.num_bins)
+            if self.additive:
+                tsvlink.data[:] = 0   # new_empty is uninitialized; add into zeros
 
         vlinks = []
         plinks = []
@@ -253,7 +305,7 @@ class DynamicOperator:
     #
     # Bounded memory: only one frame per GPU is in flight at a time (each thread
     # reuses its own input/output buffers), and an over-sized OUTPUT movie can be
-    # consumed frame-by-frame via ``sink`` without ever holding the whole result.
+    # consumed frame-by-frame via ``callback`` without ever holding the whole result.
     # A frame too big for its GPU falls back to ASTRA out-of-core tiling on that
     # GPU (serialised under a lock, since host-managed tiling picks its GPU from
     # set_gpu_index, which is process-global).
@@ -263,16 +315,20 @@ class DynamicOperator:
     # over-sized frame, and is slower than out-of-core tiling.)
     # ------------------------------------------------------------------
 
-    def stream(self, data, adjoint=False, sink=None, out=None):
+    def stream(self, data, adjoint=False, callback=None, out=None):
         """Project a whole movie across GPUs, one worker thread per device.
 
-        ``data`` is a materialized tensor or a streaming DynamicData.  If ``sink``
-        is given it is called ``sink(t, frame)`` per output frame (a host tensor)
-        and nothing is returned, so an over-sized movie's output need not be held;
-        otherwise the full result is collected and returned as a host tensor.
+        ``data`` is a materialized tensor or a streaming DynamicData.  If
+        ``callback`` is given it is called ``callback(t, frame)`` per output
+        frame (a host tensor) and nothing is returned, so an over-sized movie's
+        output need not be held; otherwise the full result is collected and
+        returned as a host tensor.
         """
         import threading
         import queue as _queue
+
+        if callback is not None and out is not None:
+            raise ValueError("Pass either 'callback' or 'out', not both.")
 
         T = self.num_bins
         devices = self._devices
@@ -299,11 +355,11 @@ class DynamicOperator:
             return fr
 
         result = None
-        sink_lock = threading.Lock()
-        if sink is None:
+        callback_lock = threading.Lock()
+        if callback is None:
             result = torch.empty((T,) + out_shape, dtype=torch.float32)
 
-            def sink(t, fr):
+            def callback(t, fr):
                 result[t] = fr
 
         q = _queue.Queue()
@@ -379,6 +435,13 @@ class DynamicOperator:
                         cfg['VolumeDataId'] = vid
                         cfg['ProjectionDataId'] = sid
                         out_id = sid
+                    # Kernel settings (supersampling) come from the frame's
+                    # projector so tiled results match the in-core path —
+                    # FP3D_CUDA/BP3D_CUDA silently ignore supersampling passed
+                    # as algorithm options (probed on 2.5.0).  The per-algorithm
+                    # GPUindex option overrides the projector's device, keeping
+                    # the thread-safe pinning.
+                    cfg['ProjectorId'] = op.astra_projector
                     cfg['option'] = {'GPUindex': dev_id}
                     alg = astra.algorithm.create(cfg)
                 astra.algorithm.run(alg)                      # the tiling — runs in parallel
@@ -391,8 +454,8 @@ class DynamicOperator:
 
             def emit_tiled(t):
                 fr = tiled(t)                                 # OOC compute OUTSIDE the lock
-                with sink_lock:                               # so frames tile in parallel
-                    sink(t, fr)
+                with callback_lock:                           # so frames tile in parallel
+                    callback(t, fr)
 
             # depth 0: nothing fits — pure out-of-core.
             if depth == 0:
@@ -412,14 +475,16 @@ class DynamicOperator:
                     in_g[b].copy_(in_h[b], non_blocking=True)  # async H2D
                 e_in[b].record(cp)
 
-            def drain(frame, b):                              # sink one finished frame
+            def drain(frame, b):                              # deliver one finished frame
                 e_out[b].synchronize()                        # its D2H has landed
                 fr = out_h[b].clone()                         # host memcpy OUTSIDE the lock
-                with sink_lock:                               # so output gathers in parallel
-                    sink(frame, fr)
+                with callback_lock:                           # so output gathers in parallel
+                    callback(frame, fr)
 
             def compute(b, t):                                # GPULink FP/BP into out_g[b]
                 op = self._get_operator(t)
+                if self.additive:
+                    out_g[b].zero_()   # per-frame ops add; don't accumulate across frames
                 if adjoint:
                     op._bp(in_g[b], out_g[b])
                 else:
@@ -485,7 +550,7 @@ class DynamicOperator:
                     with torch.cuda.stream(cp):               # async D2H(cur), overlaps next compute
                         out_h[b].copy_(out_g[b], non_blocking=True)
                     e_out[b].record(cp)
-                    if prev is not None:                      # sink the frame one step behind
+                    if prev is not None:                      # deliver the frame one step behind
                         drain(*prev)
                     prev = (cur, b)
                     cur, b = nxt, nb
@@ -510,8 +575,17 @@ class DynamicOperator:
             raise RuntimeError(errors[0])
         if result is None:
             return None
-        if out is not None and isinstance(out, torch.Tensor):
-            out.copy_(result.to(out.device))
+        if out is not None:
+            if isinstance(out, torch.Tensor):
+                if self.additive:
+                    out.add_(result.to(out.device))
+                else:
+                    out.copy_(result.to(out.device))
+            else:
+                if self.additive:
+                    out += result.numpy()
+                else:
+                    np.copyto(out, result.numpy())
             return out
         return result
 
@@ -526,8 +600,8 @@ class DynamicOperator:
     def transpose(self):
         return self._transpose
 
-    def __call__(self, volume, out=None):
-        return self._fp(volume, out)
+    def __call__(self, volume, out=None, callback=None):
+        return self._fp(volume, out, callback)
 
     def device_for(self, t):
         """Return the CUDA device string assigned to frame t."""
@@ -619,6 +693,11 @@ class DynamicOperator:
     def num_bins(self):
         return self.time_stacked_volume_geometry.num_bins
 
+    @property
+    def devices(self):
+        """GPU device ids this operator distributes frames across."""
+        return list(self._devices)
+
 
 class DynamicBackprojectionOperator:
     """Adjoint operator (backprojection) for dynamic tomography."""
@@ -627,8 +706,8 @@ class DynamicBackprojectionOperator:
         super(DynamicBackprojectionOperator, self).__init__()
         self.parent = parent
 
-    def __call__(self, projection, out=None):
-        return self.parent._bp(projection, out)
+    def __call__(self, projection, out=None, callback=None):
+        return self.parent._bp(projection, out, callback)
 
     def transpose(self):
         return self.parent

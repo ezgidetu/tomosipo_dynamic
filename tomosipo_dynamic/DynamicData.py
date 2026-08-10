@@ -20,9 +20,9 @@ def is_dynamic_data(x):
 
 def dynamic_data(geometry, initial_value: Any = None, *,
                  frame_fn: Optional[Callable[[int], Any]] = None,
-                 time_axis: int = -1):
+                 time_axis: Optional[int] = None):
     if isinstance(initial_value, DynamicData):
-        if geometry is initial_value.geometry:
+        if geometry == initial_value.geometry:
             return initial_value
         raise ValueError("initial_value is a DynamicData with a different geometry.")
     return DynamicData(geometry, initial_value, frame_fn=frame_fn, time_axis=time_axis)
@@ -37,8 +37,11 @@ class DynamicData:
         demand.  No frames are cached.  The callable may return a shared buffer
         (as ``DynamicOperator`` does), so callers must clone before the next
         ``frame_at`` call if they need to retain the data.
-      - ``initial_value`` mode : a pre-materialized array or scalar is split
-        into per-frame slices along ``time_axis`` and stored in a list.
+      - ``initial_value`` mode : a pre-materialized array is split into
+        per-frame slices along ``time_axis`` (time-first, axis 0, by default)
+        and stored in a list.  A scalar is expanded lazily into one shared
+        filled buffer the first time a frame is requested, rather than
+        materializing every frame up front.
 
     ``y_dyn[t]`` is equivalent to ``y_dyn.frame_at(t)``.
     """
@@ -46,7 +49,7 @@ class DynamicData:
     def __init__(self, geometry,
                  initial_value: Any = None, *,
                  frame_fn: Optional[Callable[[int], Any]] = None,
-                 time_axis: int = -1):
+                 time_axis: Optional[int] = None):
         super(DynamicData, self).__init__()
         self.geometry = geometry
 
@@ -60,10 +63,9 @@ class DynamicData:
             raise ValueError("Provide exactly one of 'initial_value' or 'frame_fn'.")
 
         # time_axis is only meaningful with initial_value.
-        if frame_fn is not None and time_axis != -1:
+        if frame_fn is not None and time_axis is not None:
             raise ValueError(
-                "'time_axis' has no effect when 'frame_fn' is provided; "
-                "omit it or pass time_axis=-1."
+                "'time_axis' has no effect when 'frame_fn' is provided; omit it."
             )
 
         self._frames = None     # list of arrays if initial_value is provided
@@ -72,11 +74,22 @@ class DynamicData:
         if initial_value is not None:
             arr = _as_numpy(initial_value)
             if arr.ndim == 0:
-                # constant scalar -> expand into per-time arrays shaped like the per-time geometry
-                self._frames = [_filled_like_geom(self.geometry[t], float(arr)) for t in range(self._T)]
+                # Constant scalar: share one lazily-built buffer across every
+                # frame instead of materializing self._T copies up front.
+                value = float(arr)
+                cached = None
+
+                def const_frame_fn(t):
+                    nonlocal cached
+                    if cached is None:
+                        cached = _filled_like_geom(self.geometry[t], value)
+                    return cached
+
+                self._frame_fn = const_frame_fn
             else:
-                if time_axis != -1:
-                    arr = np.moveaxis(arr, time_axis, -1)
+                axis = 0 if time_axis is None else time_axis
+                if axis != -1:
+                    arr = np.moveaxis(arr, axis, -1)
                 if arr.shape[-1] != self._T:
                     raise ValueError(f"time-last size {arr.shape[-1]} != num frames {self._T}")
                 self._frames = [arr[..., t] for t in range(self._T)]
@@ -108,44 +121,51 @@ class DynamicData:
 
         target_device = "cpu" if device is None else device
 
-        out = []
+        # Pass 1: detach each frame from any buffer frame_at() may reuse,
+        # right after fetching it and before the next call can overwrite it.
+        # Cross-type coercion (numpy -> torch) and dtype are deferred to pass
+        # 2, once every frame is already an independent copy.
+        safe = []
         for t in range(self._T):
             if progress:
                 print(f"Materializing... ({t+1}/{self._T})")
             f = self.frame_at(t)
-
             if _HAS_TORCH and isinstance(f, torch.Tensor):
-                if target_device == "cpu":
-                    f = f.detach().cpu()
-                else:
-                    f = f.detach().to(target_device)
-
-                if dtype is not None:
-                    torch_dtype = getattr(torch, np.dtype(dtype).name)
-                    f = f.to(dtype=torch_dtype)
-
+                f = f.detach().cpu() if target_device == "cpu" else f.detach().to(target_device)
                 if copy:
                     f = f.clone()
-
-                out.append(f)
-
             else:
-                arr = np.asarray(f)
-                if dtype is not None and arr.dtype != dtype:
-                    arr = arr.astype(dtype, copy=False)
+                f = np.asarray(f)
                 if copy:
-                    arr = arr.copy()
-                out.append(arr)
+                    f = f.copy()
+            safe.append(f)
 
-        if _HAS_TORCH and any(isinstance(x, torch.Tensor) for x in out):
-            return torch.stack(out, dim=0)
-        else:
-            return np.stack(out, axis=0)
+        any_torch = _HAS_TORCH and any(isinstance(f, torch.Tensor) for f in safe)
+
+        out = []
+        for f in safe:
+            if any_torch:
+                if not isinstance(f, torch.Tensor):
+                    f = torch.as_tensor(f)
+                    if target_device != "cpu":
+                        f = f.to(target_device)
+                if dtype is not None:
+                    f = f.to(dtype=_torch_dtype_from_numpy(dtype))
+            elif dtype is not None and f.dtype != dtype:
+                f = f.astype(dtype, copy=False)
+            out.append(f)
+
+        return torch.stack(out, dim=0) if any_torch else np.stack(out, axis=0)
 
     def frame_at(self, t: int) -> Any:
         if self._frames is not None:
             return self._frames[t]
         return self._frame_fn(t)
+
+
+def _torch_dtype_from_numpy(dtype) -> "torch.dtype":
+    """Map any numpy dtype to its torch equivalent without guessing attribute names."""
+    return torch.from_numpy(np.empty(0, dtype=dtype)).dtype
 
 
 def _as_numpy(x: Any) -> np.ndarray:

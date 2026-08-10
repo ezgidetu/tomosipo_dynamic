@@ -89,8 +89,9 @@ class TimeStackedVolumeGeometry:
 
         elif isinstance(index, slice):
             start, stop, step = index.indices(self._num_bins)
-            num_sliced_bins = len(range(start, stop, step))
-            return TimeStackedVolumeGeometry(self._volume_geometry, num_sliced_bins)
+            if step != 1:
+                raise NotImplementedError("Step slicing not supported")
+            return TimeStackedVolumeGeometry(self._volume_geometry, stop - start)
 
         raise TypeError("Index must be an integer or a slice.")
 
@@ -111,20 +112,15 @@ class TimeStackedVolumeGeometry:
 
     def to_vec(self):
         """
-        Converts the repeated volume geometry to a list of repeated volume vector geometries.
-        
+        Convert to a TimeStackedVolumeGeometry over the vector form of the base volume geometry.
+
         Returns
         -------
-        list of VolumeVectorGeometry
-            A list of volume vector geometries, one for each bin.
+        TimeStackedVolumeGeometry
+            The same time stacking, with the base geometry converted to a
+            VolumeVectorGeometry (counterpart of ``tomosipo``'s ``to_vec``).
         """
-        return self._volume_geometry.to_vec * self._num_bins
-    
-    '''
-    @property
-    def shape(self):
-        return (*self._volume_geometry.shape, self._num_bins)
-    '''
+        return TimeStackedVolumeGeometry(self._volume_geometry.to_vec(), self._num_bins)
 
     @property
     def num_bins(self):
