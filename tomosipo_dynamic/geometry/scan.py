@@ -374,7 +374,7 @@ class ScanGeometry:
                     f"Pass drop_last=True to discard the trailing {remainder} "
                     f"view(s), or choose a dividing bin_size."
                 )
-
+            # Explicitly drop the remainder
             total_views -= remainder
             all_vectors = all_vectors[:total_views * S]
             if self._proj_timestamps is not None:
