@@ -92,6 +92,13 @@ class DynamicOperator:
 
         self._device = torch.device(f'cuda:{self._devices[0]}')
 
+        # Which device owns each frame.  None means round robin over the
+        # devices, the right pattern when the operator is used on its own:
+        # projecting a sequence treats every frame independently.  A solver
+        # whose maps couple neighbouring frames replaces it through
+        # assign_frames, so that every reader of device_for sees one map.
+        self._frame_device = None
+
         self._transpose = DynamicBackprojectionOperator(self)
 
     def get_init_args(self):
@@ -123,6 +130,7 @@ class DynamicOperator:
                                  drop_last=drop_last)
         self.time_stacked_volume_geometry.rebin(self.scan_geometry.num_bins)
         self.astra_compat_operators = {}
+        self._frame_device = None      # sized for the old frame count
 
     def _create_single_operator(self, i):
         """Create the ASTRA projector for frame index i."""
@@ -142,7 +150,7 @@ class DynamicOperator:
         then only read this dict.
         """
         if i not in self.astra_compat_operators:
-            dev_id = self._devices[i % len(self._devices)]
+            dev_id = self._device_id(i)
             with torch.cuda.device(dev_id):
                 self.astra_compat_operators[i] = self._create_single_operator(i)
         return self.astra_compat_operators[i]
@@ -603,9 +611,49 @@ class DynamicOperator:
     def __call__(self, volume, out=None, callback=None):
         return self._fp(volume, out, callback)
 
+    def _device_id(self, t):
+        if self._frame_device is not None:
+            return self._frame_device[t]
+        return self._devices[t % len(self._devices)]
+
     def device_for(self, t):
         """Return the CUDA device string assigned to frame t."""
-        return f'cuda:{self._devices[t % len(self._devices)]}'
+        return f'cuda:{self._device_id(t)}'
+
+    def assign_frames(self, frame_lists):
+        """Record which device owns which frames, in place.
+
+        ``frame_lists[d]`` lists the frames of ``devices[d]``, and together the
+        lists must cover every frame exactly once.  The operator is the single
+        store of this map, so device_for and projector creation agree with
+        whatever dealt the frames.  It is set by the caller rather than chosen
+        here because the right dealing depends on how the solver's maps couple
+        frames, which the operator cannot know.  In place, like rebin, since a
+        solver already owns and mutates the operator it was given.  Cached
+        projectors are dropped so each is rebuilt on its owner's device.
+        """
+        if len(frame_lists) != len(self._devices):
+            raise ValueError(f"{len(frame_lists)} frame lists for "
+                             f"{len(self._devices)} devices")
+        owner = [None] * self.num_bins
+        for d, frames in zip(self._devices, frame_lists):
+            for t in frames:
+                if owner[t] is not None:
+                    raise ValueError(f"frame {t} assigned twice")
+                owner[t] = d
+        missing = [t for t, d in enumerate(owner) if d is None]
+        if missing:
+            raise ValueError(f"frames {missing} assigned to no device")
+        self._frame_device = owner
+        self.astra_compat_operators = {}
+
+    def frame_lists(self):
+        """The frames each device owns, in device order."""
+        lists = [[] for _ in self._devices]
+        pos = {d: i for i, d in enumerate(self._devices)}
+        for t in range(self.num_bins):
+            lists[pos[self._device_id(t)]].append(t)
+        return lists
 
     def __getitem__(self, index: Union[int, slice, torch.Tensor]):
         if isinstance(index, torch.Tensor):
@@ -639,6 +687,8 @@ class DynamicOperator:
         sub_op.additive = self.additive
         sub_op._devices = self._devices
         sub_op._device  = self._device
+        sub_op._frame_device = (None if self._frame_device is None
+                                else self._frame_device[start:stop])
         sub_op._transpose = DynamicBackprojectionOperator(sub_op)
         return sub_op
 
