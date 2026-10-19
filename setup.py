@@ -5,8 +5,9 @@ setup(
     version="0.1.0",
     description="Dynamic extensions for Tomosipo",
     packages=find_packages(include=["tomosipo_dynamic", "tomosipo_dynamic.*"]),
-    # tomosipo 0.6.0 calls np.array(..., copy=False), which numpy 2 rejects, so
-    # an unbounded numpy resolves to a stack that fails on the first ts.scan().
-    # Lift the bound once tomosipo supports numpy 2.
-    install_requires=["tomosipo", "torch", "numpy<2"],
+    # tomosipo 0.7.0 is the first numpy 2 compatible release. It is a git tag
+    # only, not on PyPI or conda, so install it from
+    # git+https://github.com/ahendriksen/tomosipo.git@v0.7.0 first.
+    # numpy stays below 2 because torch 2.0.1 is built against numpy 1.x.
+    install_requires=["tomosipo>=0.7.0", "torch", "numpy<2"],
 )
