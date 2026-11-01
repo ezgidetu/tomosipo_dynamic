@@ -1,5 +1,3 @@
-![img](./docs/logo.svg)
-
 # Tomosipo_Dynamic
 
 Tomosipo_Dynamic extends [Tomosipo](https://github.com/ahendriksen/tomosipo), the pythonic wrapper for the ASTRA-toolbox, from a single static scan to dynamic tomography, where the object moves while it is being measured.
@@ -25,7 +23,19 @@ The aim of this library is to:
 
 # Citing
 
-Tomosipo_Dynamic builds on `tomosipo`. If you use it in scientific publications, please cite [the tomosipo paper](https://doi.org/10.1364/oe.439909):
+If you use Tomosipo_Dynamic in scientific publications, please cite our paper, currently a preprint:
+
+``` bibtex
+@Misc{demircan-tureyen-2026-tomosipodynamic,
+  author          = {Demircan-Tureyen, Ezgi and Wang, Xinyuan and Lucka, Felix},
+  title           = {{TomosipoDynamic}: A native and unifying algorithm development
+                  framework for realistic dynamic {CT} reconstruction},
+  year            = 2026,
+  note            = {Preprint},
+}
+```
+
+Tomosipo_Dynamic builds on `tomosipo`, so please also cite [the tomosipo paper](https://doi.org/10.1364/oe.439909):
 
 ``` bibtex
 @Article{hendriksen-2021-tomos,
@@ -138,4 +148,4 @@ A.T(y, callback=lambda t, frame: np.save(f"frame_{t}.npy", frame))
 
 # Acknowledgements
 
-Tomosipo_Dynamic adapts a large portion of its code from [tomosipo](https://github.com/ahendriksen/tomosipo), developed by the Computational Imaging group at CWI, and its logo is an animated version of the tomosipo logo. See [NOTICE.txt](NOTICE.txt).
+Tomosipo_Dynamic adapts a large portion of its code from [tomosipo](https://github.com/ahendriksen/tomosipo), developed by the Computational Imaging group at CWI. See [NOTICE.txt](NOTICE.txt).
