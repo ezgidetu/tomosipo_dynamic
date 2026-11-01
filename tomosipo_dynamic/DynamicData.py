@@ -41,7 +41,10 @@ class DynamicData:
         per-frame slices along ``time_axis`` (time-first, axis 0, by default)
         and stored in a list.  A scalar is expanded lazily into one shared
         filled buffer the first time a frame is requested, rather than
-        materializing every frame up front.
+        materializing every frame up front.  Over a ScanGeometry, a 3D array
+        is the raw view stream (rows, projections, cols) and is kept as given,
+        frame t gathers its projections through the geometry's current bins,
+        so the data follow every later rebin (``follows_binning``).
 
     ``y_dyn[t]`` is equivalent to ``y_dyn.frame_at(t)``.
     """
@@ -54,7 +57,7 @@ class DynamicData:
         self.geometry = geometry
 
         try:
-            self._T = int(self.geometry.num_bins)
+            int(self.geometry.num_bins)
         except Exception as e:
             raise ValueError("geometry must expose a valid `num_bins` integer.") from e
 
@@ -70,8 +73,14 @@ class DynamicData:
 
         self._frames = None     # list of arrays if initial_value is provided
         self._frame_fn = None   # callable(i) -> array if provided
+        self.follows_binning = False
 
-        if initial_value is not None:
+        if (initial_value is not None and time_axis is None
+                and hasattr(geometry, 'projection_indices') and np.ndim(initial_value) == 3):
+            views = initial_value
+            self._frame_fn = lambda t: _gather(views, self.geometry.projection_indices[t])
+            self.follows_binning = True
+        elif initial_value is not None:
             arr = _as_numpy(initial_value)
             if arr.ndim == 0:
                 # Constant scalar: share one lazily-built buffer across every
@@ -95,6 +104,10 @@ class DynamicData:
                 self._frames = [arr[..., t] for t in range(self._T)]
         else:
             self._frame_fn = frame_fn
+
+    @property
+    def _T(self):
+        return int(self.geometry.num_bins)
 
     def __len__(self):
         return self._T
@@ -179,6 +192,13 @@ def _as_numpy(x: Any) -> np.ndarray:
             )
         return x.detach().cpu().numpy()
     return np.asarray(x)
+
+
+def _gather(views, idx):
+    """Projections idx of a raw view stream (rows, projections, cols)."""
+    if _HAS_TORCH and isinstance(views, torch.Tensor):
+        return views[:, torch.as_tensor(idx, device=views.device)]
+    return np.asarray(views)[:, idx]
 
 
 def _filled_like_geom(geom, value: float) -> np.ndarray:

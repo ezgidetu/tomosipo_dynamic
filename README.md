@@ -1,15 +1,141 @@
-# tomosipo_dynamic
+![img](./docs/logo.svg)
 
-Tomosipo_Dynamic is an extension to [Tomosipo](https://github.com/ahendriksen/tomosipo), which is a pythonic wrapper for the ASTRA-toolbox.
+# Tomosipo_Dynamic
 
-This library aims at 
+Tomosipo_Dynamic extends [Tomosipo](https://github.com/ahendriksen/tomosipo), the pythonic wrapper for the ASTRA-toolbox, from a single static scan to dynamic tomography, where the object moves while it is being measured.
 
-- providing an easy-to-use API for dynamic tomography problems with or without explicit (parameterized) motion model,
-- seamless integration with deep learning framework [PyTorch](https://pytorch.org),
-- efficient handling of time-series of operators.
+The aim of this library is to:
 
-The [tsd_algorithms](https://github.com/ezdetum/tsd_algorithms) library contains examples of reconstruction algorithms using Tomosipo_Dynamic.
+-   Describe a whole acquisition with one geometry and one operator, instead of a list of per-frame operators
+    -   The [tsd_algorithms](https://github.com/ezdetum/tsd_algorithms) library contains reconstruction algorithms using Tomosipo_Dynamic
+-   Change the temporal resolution of a scan with a single `rebin` call
+-   Handle sequences at any scale through one interface
+    -   Spread frames across GPUs with one argument
+    -   Read frames on demand, so a sequence need not fit in memory
+    -   Tile a frame larger than GPU memory
+-   Integrate with [PyTorch](https://pytorch.org)
 
-motion_operator_support.py defines an extensible MotionOperator class,  including an example based on [ImWIP](https://github.com/RendersJens/ImWIP) backend, for integrating explicit motion models.
+1.  [Citing](#citing)
+2.  [Installation](#installation)
+3.  [Usage](#usage)
+    1.  [Create geometries and change the temporal resolution](#create-geometries-and-change-the-temporal-resolution)
+    2.  [Express algorithms succinctly](#express-algorithms-succinctly)
+    3.  [Work with sequences that do not fit in memory](#work-with-sequences-that-do-not-fit-in-memory)
+4.  [Acknowledgements](#acknowledgements)
 
-All codes are adapted versions of https://github.com/ahendriksen/tomosipo.
+# Citing
+
+Tomosipo_Dynamic builds on `tomosipo`. If you use it in scientific publications, please cite [the tomosipo paper](https://doi.org/10.1364/oe.439909):
+
+``` bibtex
+@Article{hendriksen-2021-tomos,
+  author          = {Hendriksen, Allard and Schut, Dirk and Palenstijn, Willem
+                  Jan and Viganò, Nicola and Kim, Jisoo and Pelt, Dani{\"e}l and
+                  van Leeuwen, Tristan and Batenburg, K. Joost},
+  title           = {Tomosipo: Fast, Flexible, and Convenient {3D} Tomography for
+                  Complex Scanning Geometries in {Python}},
+  journal         = {Optics Express},
+  year            = 2021,
+  doi             = {10.1364/oe.439909},
+  url             = {https://doi.org/10.1364/oe.439909},
+  issn            = {1094-4087},
+  month           = {Oct},
+  publisher       = {The Optical Society},
+}
+```
+
+# Installation
+
+A minimal installation requires a CUDA GPU, Python, PyTorch and NumPy below version 2. Tomosipo 0.7.0 is available as a git tag only, so install it first:
+
+```
+pip install astra-toolbox==2.5.0
+pip install git+https://github.com/ahendriksen/tomosipo.git@v0.7.0
+pip install git+https://github.com/ezdetum/tomosipo_dynamic.git
+```
+
+Tested with ASTRA-toolbox 2.5.0, tomosipo 0.7.0, PyTorch 2.2.0 under CUDA 11.8, NumPy 1.26.4 and Python 3.12. The ASTRA-toolbox version matters for multi-GPU performance, since earlier releases scale differently on the same hardware.
+
+# Usage
+
+## Create geometries and change the temporal resolution
+
+A `ScanGeometry` holds the whole acquisition as a stream of views, each with its own position and acquisition time. `rebin` groups the views into time frames, and every call regroups from the acquisition order, so the same scan can be rebinned at any resolution.
+
+``` python
+import numpy as np
+import tomosipo_dynamic as tsd
+
+# 720 views over two rotations, 45 views per frame
+sg = tsd.scan(num_views=720, angular_increment=4 * np.pi / 720,
+              pg_type="parallel", det_shape=(128, 192))
+sg.rebin(bin_size=45)
+print(sg.num_bins)            # 16
+
+# One volume per frame, and one operator for the whole sequence
+tsvg = tsd.time_stacked_volume(num_bins=sg.num_bins, shape=(128, 128, 128))
+A = tsd.dynamicoperator(tsvg, sg, devices=[0])
+print(A.domain_shape)         # (16, 128, 128, 128)
+print(A.range_shape)          # (16, 128, 45, 192)
+
+# Half the temporal resolution, with no new operator
+A.rebin(bin_size=90)
+print(A.domain_shape)         # (8, 128, 128, 128)
+A.rebin(bin_size=45)
+```
+
+`A[t]` is the projection operator of frame `t`, and `A[i:j]` a sub-operator over a range of frames.
+
+## Express algorithms succinctly
+
+The forward projection `A(X)` and the backprojection `A.T(Y)` act on the whole sequence, so SIRT reads as in `tomosipo`, here with a cube that moves between frames.
+
+``` python
+import torch
+
+dev = torch.device("cuda")
+
+# A cube that moves along the x axis
+X = torch.zeros(A.domain_shape, device=dev)
+for t in range(A.num_bins):
+    X[t, 50:80, 50:80, 10 + 5 * t:40 + 5 * t] = 1.0
+y = A(X)
+
+# Prepare preconditioning matrices R and C
+R = 1 / A(torch.ones_like(X)).clamp(min=1e-6)
+C = 1 / A.T(torch.ones_like(y)).clamp(min=1e-6)
+
+# Reconstruct all frames, each from its own 45 views
+x_rec = torch.zeros_like(X)
+for i in range(100):
+    x_rec += C * A.T(R * (y - A(x_rec)))
+```
+
+Building the operator with `devices=[0, 1, 2, 3]` spreads the frames across those GPUs, with no change to this code. The output kind follows the input kind, here a tensor on the input's device.
+
+## Work with sequences that do not fit in memory
+
+A `DynamicData` hands out one frame at a time, and streams through the operator frame by frame. `load_frame(t)` is yours to supply, for instance reading frame `t` from disk.
+
+``` python
+X = tsd.dynamic_data(tsvg, frame_fn=load_frame)
+Y = A(X)                      # X is read one frame at a time
+X_rec = A.T(Y)
+```
+
+Measurements kept as the raw view stream, of shape (rows, projections, cols), follow every later rebin.
+
+``` python
+y = tsd.dynamic_data(sg, views)
+A.rebin(bin_size=90)          # y now hands out frames of 90 views
+```
+
+A `callback` receives the output frame by frame, so the full result need never be held in memory at once.
+
+``` python
+A.T(y, callback=lambda t, frame: np.save(f"frame_{t}.npy", frame))
+```
+
+# Acknowledgements
+
+Tomosipo_Dynamic adapts a large portion of its code from [tomosipo](https://github.com/ahendriksen/tomosipo), developed by the Computational Imaging group at CWI, and its logo is an animated version of the tomosipo logo. See [NOTICE.txt](NOTICE.txt).

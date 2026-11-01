@@ -1,13 +1,62 @@
 import torch
 import astra
 import tomosipo
-import tomosipo.torch_support  # noqa: F401 — enables torch tensors through tomosipo ops
+import tomosipo.torch_support  # enables torch tensors through tomosipo ops
 import numpy as np
+from types import SimpleNamespace
 import tomosipo_dynamic as tsd
 from tomosipo.astra import direct_fp, direct_bp
 from tomosipo.Data import Data
 from tomosipo_dynamic.DynamicData import DynamicData, is_dynamic_data
 from typing import Union
+import queue
+import threading
+
+# TEMPORARY build marker for the 2026-10-20 server run, remove afterwards.
+print(f"[tomosipo_dynamic] DynamicOperator build 2026-10-21 (pinned tiled staging, rebin follows acquisition) "
+      f"from {__file__}, tomosipo {tomosipo.__version__}, astra {astra.__version__}", flush=True)
+
+# ASTRA's object registry (link/create/delete) is not thread-safe.
+_ASTRA_REG_LOCK = threading.Lock()
+# What ASTRA allocates beyond its texture copy of the input, about 25 MiB
+# measured on 2.5.0.
+_ASTRA_MARGIN = 64 << 20
+
+
+def _room_for_astra(dev, in_numel):
+    """True if device dev can hold ASTRA's texture copy of an input of in_numel
+    floats.  ASTRA 2.5 handles a failed GPU allocation inside a GPU-resident
+    projection by printing an error and returning normally with a wrong
+    output, so the room has to be there before the call."""
+    need = in_numel * 4 + _ASTRA_MARGIN
+    if torch.cuda.mem_get_info(dev)[0] >= need:
+        return True
+    torch.cuda.empty_cache()             # cached blocks are invisible to ASTRA's cudaMalloc
+    return torch.cuda.mem_get_info(dev)[0] >= need
+
+
+class _HostStage:
+    """Reused host buffers a tiled frame passes through.  They are pinned with
+    cudaHostRegister when possible, which makes ASTRA's transfers several times
+    faster than through fresh pageable memory, and release() unpins them at
+    once.  The portable flag makes the pinning count for every GPU."""
+
+    def __init__(self, in_shape, out_shape):
+        cudart = torch.cuda.cudart()
+        self.inp = torch.empty(in_shape, dtype=torch.float32)
+        self.out = torch.empty(out_shape, dtype=torch.float32)
+        self._pinned = [b for b in (self.inp, self.out)
+                        if cudart.cudaHostRegister(b.data_ptr(), b.numel() * 4, 1)
+                        == cudart.cudaError.success]
+
+    def release(self):
+        cudart = torch.cuda.cudart()
+        for b in self._pinned:
+            cudart.cudaHostUnregister(b.data_ptr())
+        self._pinned = []
+
+    def __del__(self):
+        self.release()
 
 
 def _to_link(dynamic_geometry, x):
@@ -35,8 +84,10 @@ def dynamicoperator(time_stacked_volume_geometry,
 
     devices: int, list of ints, or None.
         Which CUDA device(s) to use.  None or a single int → single-GPU (frames
-        that fit run zero-copy; a host-resident frame larger than the GPU streams
-        out of core via ASTRA tiling).  A list of ints → standalone inter-frame
+        that fit run zero-copy; a frame whose projection, including ASTRA's
+        texture copy of the input, does not fit the GPU streams out of core via
+        ASTRA tiling, except that a stacked movie already on the GPU raises
+        MemoryError instead).  A list of ints → standalone inter-frame
         multi-GPU: whole frames are distributed across the GPUs, one worker
         thread per device (see ``stream``).  The list is also read as metadata by
         the frame-parallel engine in ``tsd_algorithms``.
@@ -62,19 +113,14 @@ class DynamicOperator:
     """
     A matrix-free dynamic tomography projection operator.
 
-    With ``devices=[d0, d1, ...]`` it parallelises a whole movie across GPUs
-    itself, one worker thread per device, distributing whole frames (see
-    ``stream``).  Threads are correct here because each frame is just an ASTRA
-    FP/BP, which releases the GIL and is thread-safe on 2.5, and the GPU is
-    chosen by the data (zero-copy GPULink follows the tensor's device) rather
-    than the process-global ``set_gpu_index``.  With a single device it runs
-    sequentially, so it is also safe inside a worker of ``tsd_algorithms``.
+    With several devices, ``stream`` distributes whole frames across them,
+    one worker thread per device.  With one device it runs sequentially, so it
+    is also safe inside a worker of ``tsd_algorithms``.
     """
 
     def __init__(self, time_stacked_volume_geometry, scan_geometry,
                  voxel_supersampling=1, detector_supersampling=1, additive=False,
                  devices=None):
-        super(DynamicOperator, self).__init__()
         self.time_stacked_volume_geometry = time_stacked_volume_geometry
         self.scan_geometry = scan_geometry
         self.voxel_supersampling = voxel_supersampling
@@ -106,7 +152,7 @@ class DynamicOperator:
 
         Workers call ``dynamicoperator(**A.get_init_args(), devices=[device_id])``
         to create an equivalent single-GPU operator in their own CUDA context.
-        All returned values are pure Python / numpy — safe to pickle with spawn.
+        All returned values are pure Python or numpy, safe to pickle with spawn.
         """
         return {
             'time_stacked_volume_geometry': self.time_stacked_volume_geometry,
@@ -123,8 +169,10 @@ class DynamicOperator:
         geometry's bin count to the new binning, and drops the cached per-frame
         ASTRA projectors, which were built for the old angle grouping.
 
-        Note: the range shape changes with the binning, so projection data made
-        under the old binning must be regrouped accordingly by the caller.
+        Measurements kept as the raw view stream, a 3D array or a DynamicData
+        built from one over this scan geometry, follow the new bins with no
+        further call.  Data already grouped as (T, R, P, C) hold only the
+        binning they were made with.
         """
         self.scan_geometry.rebin(bin_size, num_bins=num_bins, interleaved=interleaved,
                                  drop_last=drop_last)
@@ -191,7 +239,7 @@ class DynamicOperator:
         if callback is not None:
             frame_fn = self._single_gpu_frames(data, adjoint)
             for t in range(self.num_bins):
-                callback(t, frame_fn(t).detach().cpu())
+                callback(t, frame_fn(t).detach().to('cpu', copy=True))   # the callback owns its frame
             return None
 
         if is_dynamic_data(data):
@@ -206,13 +254,15 @@ class DynamicOperator:
                 return out
             return tsd.dynamic_data(out_geom, frame_fn=frame_fn)
 
-        return self._bp_materialized(data, out) if adjoint else self._fp_materialized(data, out)
+        return self._apply_materialized(data, out, adjoint)
 
     def _single_gpu_frames(self, data, adjoint):
         """Return a frame_fn producing per-frame results on this operator's
         device, for a materialized or DynamicData input.  The result buffer is
         reused between frames, so callers must copy before the next call if
-        they need to retain a frame."""
+        they need to retain a frame.  If the first frame's buffers and ASTRA's
+        texture copy of it do not fit on the device, every frame is instead
+        projected out of core and returned in a reused host buffer."""
         dev = self._device
         op0 = self._get_operator(0)
         in_shape  = tuple(op0.range_shape  if adjoint else op0.domain_shape)
@@ -222,13 +272,35 @@ class DynamicOperator:
         if not dyn:
             data = self._coerce_range_shape(data) if adjoint else self._coerce_domain_shape(data)
 
-        staged  = None
-        out_buf = torch.empty(out_shape, device=dev, dtype=torch.float32)
+        staged = out_buf = stage = None
+        resident = None                   # decided at the first frame
+        # Which path projected each frame, {t: (device, 'resident' | 'tiled')}.
+        self.last_paths = paths = {}
 
         def frame_fn(i):
-            nonlocal staged
+            nonlocal staged, out_buf, stage, resident
             f = data.frame_at(i) if dyn else data[i]
-            if not (isinstance(f, torch.Tensor) and f.is_cuda):
+            on_gpu = isinstance(f, torch.Tensor) and f.is_cuda
+            if resident is None:
+                try:
+                    out_buf = torch.empty(out_shape, device=dev, dtype=torch.float32)
+                    if not on_gpu:
+                        staged = torch.empty(in_shape, device=dev, dtype=torch.float32)
+                    resident = _room_for_astra(dev, int(np.prod(in_shape)))
+                except torch.cuda.OutOfMemoryError:
+                    resident = False
+                if not resident:
+                    staged = out_buf = None
+                    torch.cuda.empty_cache()
+            if not resident:
+                if stage is None:
+                    stage = _HostStage(in_shape, out_shape)
+                stage.inp.copy_(f if isinstance(f, torch.Tensor)
+                                else torch.as_tensor(np.array(f), dtype=torch.float32))
+                self._project_tiled(i, stage.inp, stage.out, adjoint, self._devices[0])
+                paths[i] = (self._devices[0], 'tiled')
+                return stage.out
+            if not on_gpu:
                 if staged is None:
                     staged = torch.empty(in_shape, device=dev, dtype=torch.float32)
                 staged.copy_(f if isinstance(f, torch.Tensor)
@@ -243,115 +315,109 @@ class DynamicOperator:
                 op._bp(f, out_buf)
             else:
                 op._fp(f, out_buf)
+            paths[i] = (self._devices[0], 'resident')
             return out_buf
 
         return frame_fn
 
-    def _fp_materialized(self, volume, out=None):
-        volume = self._coerce_domain_shape(volume)
-        tsvlink = _to_link(self.time_stacked_volume_geometry, volume)
-
-        if out is not None:
-            slink = _to_link(self.scan_geometry, out)
+    def _apply_materialized(self, data, out, adjoint):
+        """Project a stacked movie frame by frame through tomosipo links, on the
+        host or on the device that holds it."""
+        if adjoint:
+            data, src_geom, dst_geom = self._coerce_range_shape(data), self.scan_geometry, self.time_stacked_volume_geometry
         else:
-            slink = tsvlink.new_empty(self.range_shape, self.num_bins)
-            if self.additive:
-                slink.data[:] = 0   # new_empty is uninitialized; add into zeros
-
-        vlinks = []
-        plinks = []
-        for i in range(self.num_bins):
-            xi_view = tsvlink.data[i, ...]
-            yi_view = slink.data[i, ...]
-            if isinstance(xi_view, torch.Tensor) and not xi_view.is_contiguous():
-                xi_view = xi_view.contiguous()
-            vlinks.append(tomosipo.link(self.time_stacked_volume_geometry[i], xi_view))
-            plinks.append(tomosipo.link(self.scan_geometry[i], yi_view))
-
-        for i in range(self.num_bins):
-            direct_fp(self._get_operator(i).astra_projector, vlinks[i], plinks[i], additive=self.additive)
-
-        return slink.data
-
-    def _bp_materialized(self, projection, out=None):
-        projection = self._coerce_range_shape(projection)
-        slink = _to_link(self.scan_geometry, projection)
-
+            data, src_geom, dst_geom = self._coerce_domain_shape(data), self.time_stacked_volume_geometry, self.scan_geometry
+        src = _to_link(src_geom, data)
         if out is not None:
-            tsvlink = _to_link(self.time_stacked_volume_geometry, out)
+            dst = _to_link(dst_geom, out)
         else:
-            tsvlink = slink.new_empty(self.domain_shape, self.num_bins)
+            dst = src.new_empty(self.domain_shape if adjoint else self.range_shape, self.num_bins)
             if self.additive:
-                tsvlink.data[:] = 0   # new_empty is uninitialized; add into zeros
+                dst.data[:] = 0   # new_empty is uninitialized, add into zeros
 
-        vlinks = []
-        plinks = []
+        op0 = self._get_operator(0)
+        self._check_room_on_gpu(src.data, int(np.prod(op0.range_shape if adjoint else op0.domain_shape)))
+        project = direct_bp if adjoint else direct_fp
         for i in range(self.num_bins):
-            yi = slink.data[i, ...]
-            xi = tsvlink.data[i, ...]
-            if isinstance(yi, torch.Tensor) and not yi.is_contiguous():
-                yi = yi.contiguous()
-            if isinstance(xi, torch.Tensor) and not xi.is_contiguous():
-                xi = xi.contiguous()
-            plinks.append(tomosipo.link(self.scan_geometry[i], yi))
-            vlinks.append(tomosipo.link(self.time_stacked_volume_geometry[i], xi))
+            s_i, d_i = src.data[i, ...], dst.data[i, ...]
+            if isinstance(s_i, torch.Tensor) and not s_i.is_contiguous():
+                s_i = s_i.contiguous()
+            vol, sino = (d_i, s_i) if adjoint else (s_i, d_i)
+            project(self._get_operator(i).astra_projector,
+                    tomosipo.link(self.time_stacked_volume_geometry[i], vol),
+                    tomosipo.link(self.scan_geometry[i], sino), additive=self.additive)
+        return dst.data
 
-        for i in range(self.num_bins):
-            direct_bp(self._get_operator(i).astra_projector, vlinks[i], plinks[i], additive=self.additive)
+    def _check_room_on_gpu(self, data, frame_numel):
+        """A movie already on a GPU is projected there.  Raise when ASTRA's
+        texture copy of one frame does not fit next to it, since ASTRA would
+        return a wrong result without an error.  Tiling is not attempted, the
+        movie leaves ASTRA's tiler too little of the device to rely on.  Host
+        data needs no check, ASTRA tiles it itself."""
+        if (isinstance(data, torch.Tensor) and data.is_cuda
+                and not _room_for_astra(data.device, frame_numel)):
+            raise MemoryError(
+                f"no room on {data.device} for the projector's {frame_numel * 4 / 2**20:.0f} MiB "
+                f"working copy of a frame next to the movie; pass the movie on the host or as "
+                f"a DynamicData to have frames that do not fit tiled out of core")
 
-        return tsvlink.data
-
-    # ------------------------------------------------------------------
-    # Standalone multi-GPU engine (devices=[list]).  A whole movie is distributed
-    # over the GPUs by one persistent worker THREAD per device, pulling frame
-    # indices from a shared queue (automatic load balancing).  Threads — not
-    # processes — because each frame is just an ASTRA FP/BP, which releases the
-    # GIL and is thread-safe on 2.5, and the GPU is chosen by the data (zero-copy
-    # GPULink follows the tensor's device) instead of the process-global
-    # set_gpu_index.  So no IPC, no shared-memory ring, no pickling: threads share
-    # the input directly and write results straight into one output tensor.
-    #
-    # Bounded memory: only one frame per GPU is in flight at a time (each thread
-    # reuses its own input/output buffers), and an over-sized OUTPUT movie can be
-    # consumed frame-by-frame via ``callback`` without ever holding the whole result.
-    # A frame too big for its GPU falls back to ASTRA out-of-core tiling on that
-    # GPU (serialised under a lock, since host-managed tiling picks its GPU from
-    # set_gpu_index, which is process-global).
-    #
-    # (ASTRA-native intra-frame volume splitting is NOT used: it replicates the
-    # whole volume on every device, so it neither saves memory nor fits an
-    # over-sized frame, and is slower than out-of-core tiling.)
-    # ------------------------------------------------------------------
+    def _project_tiled(self, t, src, dst, adjoint, dev_id):
+        """Project frame t out of core on GPU dev_id, ASTRA tiling host-resident
+        data in z-slabs.  src and dst, contiguous float32 host tensors, are
+        linked into ASTRA rather than copied, so dst receives the result in
+        place.  The GPU is chosen per algorithm through its GPUindex option, so
+        frames on different GPUs tile in parallel, and only ASTRA's object
+        registry is serialised."""
+        op = self._get_operator(t)
+        vol, sino = (dst, src) if adjoint else (src, dst)
+        with _ASTRA_REG_LOCK:
+            vid = astra.data3d.link('-vol', op.astra_compat_vg.to_astra(), vol)
+            sid = astra.data3d.link('-proj3d', op.astra_compat_pg.to_astra(), sino)
+            if adjoint:
+                cfg = astra.astra_dict('BP3D_CUDA')
+                cfg['ReconstructionDataId'] = vid
+            else:
+                cfg = astra.astra_dict('FP3D_CUDA')
+                cfg['VolumeDataId'] = vid
+            cfg['ProjectionDataId'] = sid
+            # The frame's projector carries the supersampling, which FP3D_CUDA
+            # and BP3D_CUDA ignore when given as algorithm options (2.5.0), so
+            # tiled frames match the in-core path.
+            cfg['ProjectorId'] = op.astra_projector
+            cfg['option'] = {'GPUindex': dev_id}
+            alg = astra.algorithm.create(cfg)
+        astra.algorithm.run(alg)                      # the tiling, outside the lock
+        with _ASTRA_REG_LOCK:
+            astra.algorithm.delete(alg)
+            astra.data3d.delete([vid, sid])           # unlinks, the tensors stay
 
     def stream(self, data, adjoint=False, callback=None, out=None):
-        """Project a whole movie across GPUs, one worker thread per device.
+        """Project a whole movie across the operator's GPUs, one worker thread
+        per device pulling frames from a shared queue.
 
-        ``data`` is a materialized tensor or a streaming DynamicData.  If
-        ``callback`` is given it is called ``callback(t, frame)`` per output
-        frame (a host tensor) and nothing is returned, so an over-sized movie's
-        output need not be held; otherwise the full result is collected and
-        returned as a host tensor.
+        Threads suffice since ASTRA releases the GIL while it projects and the
+        data, not a process-global setting, chooses each frame's GPU.  ``data``
+        is a materialized tensor or a streaming DynamicData.  With ``callback``,
+        ``callback(t, frame)`` receives each output frame as its own host
+        tensor and nothing is returned, so an oversized output movie is never
+        held.  Otherwise the result is collected into one host tensor.
+        ``self.last_paths`` records, per frame, the device and the path that
+        projected it, {t: (device, 'double' | 'single' | 'tiled')}.  ASTRA's own
+        multi-GPU mode, which splits one frame across devices, is not used.
         """
-        import threading
-        import queue as _queue
-
         if callback is not None and out is not None:
             raise ValueError("Pass either 'callback' or 'out', not both.")
 
         T = self.num_bins
-        devices = self._devices
-
-        # Pre-create every frame's projector here — lazy creation in the workers
-        # would race the dict — so the threads below only read it.
+        # Every projector is built here, the workers only read them, since
+        # building them from several threads would race.
         for t in range(T):
             self._get_operator(t)
-
         per = self._get_operator(0)
         out_shape = tuple(per.domain_shape if adjoint else per.range_shape)
         in_shape  = tuple(per.range_shape  if adjoint else per.domain_shape)
+        in_numel = int(np.prod(in_shape))
 
-        # Frame source: a tensor (GPU or host) or a streaming DynamicData.  Coerce
-        # a materialized input to (T, *frame) once, then index per frame.
         dyn = is_dynamic_data(data)
         if not dyn:
             data = self._coerce_range_shape(data) if adjoint else self._coerce_domain_shape(data)
@@ -362,218 +428,144 @@ class DynamicOperator:
                 fr = torch.as_tensor(np.asarray(fr, dtype=np.float32))
             return fr
 
-        result = None
+        collect = callback is None
+        result = torch.empty((T,) + out_shape, dtype=torch.float32) if collect else None
         callback_lock = threading.Lock()
-        if callback is None:
-            result = torch.empty((T,) + out_shape, dtype=torch.float32)
-
-            def callback(t, fr):
-                result[t] = fr
-
-        q = _queue.Queue()
+        self.last_paths = paths = {}
+        q = queue.Queue()
         for t in range(T):
             q.put(t)
         errors = []
-        astra_reg_lock = threading.Lock()   # guards ASTRA's object registry (create/get/delete)
 
         def worker(dev_id):
-            # Per-GPU pipeline with pinned host staging and a separate copy stream.
-            # Buffering ADAPTS to frame size:
-            #   depth 2 -> double buffer: frame N+1's H2D overlaps frame N's compute,
-            #              and frame N's D2H overlaps frame N+1's compute (op._fp/_bp
-            #              block until done, so out_g is ready on return).  Both
-            #              transfers hide behind ASTRA compute.
-            #   depth 1 -> single buffer: GPU-resident but serial (no overlap); used
-            #              when 2x a frame won't fit.  Still parallel across GPUs.
-            #   depth 0 -> frame doesn't fit at all: ASTRA tiles it out of core
-            #              (serialised via the set_gpu_index lock).
-            # A frame that OOMs the GPULink compute also falls back to tiling.
+            # Each device picks its regime once, from what fits next to ASTRA's
+            # texture copy of the input (see _room_for_astra):
+            #   double  two buffers, the next frame's upload and the previous
+            #           frame's download overlap the current projection
+            #   single  one buffer, resident on the GPU but serial
+            #   tiled   the frame does not fit, ASTRA tiles it from host memory
             dev = torch.device(f'cuda:{dev_id}')
-            cp = torch.cuda.Stream(device=dev)
-
-            depth = 2
-            in_g = out_g = None
-            while depth >= 1:                                 # shrink until the buffers fit
-                try:
-                    in_g  = [torch.empty(in_shape,  device=dev, dtype=torch.float32) for _ in range(depth)]
-                    out_g = [torch.empty(out_shape, device=dev, dtype=torch.float32) for _ in range(depth)]
-                    break
-                except torch.cuda.OutOfMemoryError:
-                    in_g = out_g = None
-                    torch.cuda.empty_cache()
-                    depth -= 1
-            if depth >= 1:
-                try:
-                    in_h  = [torch.empty(in_shape,  dtype=torch.float32, pin_memory=True) for _ in range(depth)]
-                    out_h = [torch.empty(out_shape, dtype=torch.float32, pin_memory=True) for _ in range(depth)]
-                except Exception:                             # pinned alloc may fail -> pageable
-                    in_h  = [torch.empty(in_shape,  dtype=torch.float32) for _ in range(depth)]
-                    out_h = [torch.empty(out_shape, dtype=torch.float32) for _ in range(depth)]
-                e_in  = [torch.cuda.Event() for _ in range(depth)]
-                e_out = [torch.cuda.Event() for _ in range(depth)]
+            cp = torch.cuda.Stream(device=dev)            # copies run beside the projection
+            now = None                                    # frame in progress, for errors
 
             def pull():
                 try:
                     return q.get_nowait()
-                except _queue.Empty:
+                except queue.Empty:
                     return None
 
-            def tiled(t):
-                # Over-sized frame: host-managed data3d, ASTRA tiles it in z-slabs.
-                # The GPU is pinned per-ALGORITHM via cfg['option']['GPUindex'] (thread-
-                # safe) instead of the process-global set_gpu_index, so frames on
-                # different GPUs tile in PARALLEL.  Only ASTRA's object registry
-                # (create/get/delete) is serialised; the tiling run() is concurrent.
-                op = self._get_operator(t)
-                vg_astra = op.astra_compat_vg.to_astra()
-                pg_astra = op.astra_compat_pg.to_astra()
-                in_host = frame_of(t).detach().to('cpu').numpy().astype(np.float32, copy=False)
-                with astra_reg_lock:
-                    if adjoint:
-                        sid = astra.data3d.create('-proj3d', pg_astra, in_host)
-                        vid = astra.data3d.create('-vol', vg_astra, 0)
-                        cfg = astra.astra_dict('BP3D_CUDA')
-                        cfg['ProjectionDataId'] = sid
-                        cfg['ReconstructionDataId'] = vid
-                        out_id = vid
-                    else:
-                        vid = astra.data3d.create('-vol', vg_astra, in_host)
-                        sid = astra.data3d.create('-proj3d', pg_astra, 0)
-                        cfg = astra.astra_dict('FP3D_CUDA')
-                        cfg['VolumeDataId'] = vid
-                        cfg['ProjectionDataId'] = sid
-                        out_id = sid
-                    # Kernel settings (supersampling) come from the frame's
-                    # projector so tiled results match the in-core path —
-                    # FP3D_CUDA/BP3D_CUDA silently ignore supersampling passed
-                    # as algorithm options (probed on 2.5.0).  The per-algorithm
-                    # GPUindex option overrides the projector's device, keeping
-                    # the thread-safe pinning.
-                    cfg['ProjectorId'] = op.astra_projector
-                    cfg['option'] = {'GPUindex': dev_id}
-                    alg = astra.algorithm.create(cfg)
-                astra.algorithm.run(alg)                      # the tiling — runs in parallel
-                with astra_reg_lock:
-                    out_host = astra.data3d.get(out_id).copy()
-                    astra.algorithm.delete(alg)
-                    astra.data3d.delete(vid)
-                    astra.data3d.delete(sid)
-                return torch.from_numpy(out_host)
+            def alloc(depth):
+                try:
+                    in_g  = [torch.empty(in_shape,  device=dev, dtype=torch.float32) for _ in range(depth)]
+                    out_g = [torch.empty(out_shape, device=dev, dtype=torch.float32) for _ in range(depth)]
+                    fits = _room_for_astra(dev, in_numel)
+                except torch.cuda.OutOfMemoryError:
+                    fits = False
+                if not fits:
+                    in_g = out_g = None                   # release what did fit
+                    torch.cuda.empty_cache()
+                    return None
+                try:
+                    in_h  = [torch.empty(in_shape,  dtype=torch.float32, pin_memory=True) for _ in range(depth)]
+                    out_h = [torch.empty(out_shape, dtype=torch.float32, pin_memory=True) for _ in range(depth)]
+                except Exception:                         # pinning may fail, then pageable
+                    in_h  = [torch.empty(in_shape,  dtype=torch.float32) for _ in range(depth)]
+                    out_h = [torch.empty(out_shape, dtype=torch.float32) for _ in range(depth)]
+                return SimpleNamespace(
+                    label='double' if depth == 2 else 'single',
+                    in_g=in_g, out_g=out_g, in_h=in_h, out_h=out_h,
+                    e_in=[torch.cuda.Event() for _ in range(depth)],
+                    e_out=[torch.cuda.Event() for _ in range(depth)])
 
-            def emit_tiled(t):
-                fr = tiled(t)                                 # OOC compute OUTSIDE the lock
-                with callback_lock:                           # so frames tile in parallel
-                    callback(t, fr)
-
-            # depth 0: nothing fits — pure out-of-core.
-            if depth == 0:
-                cur = pull()
-                while cur is not None:
-                    try:
-                        emit_tiled(cur)
-                    except Exception as e:
-                        errors.append(f"multi-GPU thread (frame {cur}): {type(e).__name__}: {e}")
-                        torch.cuda.empty_cache(); return
-                    cur = pull()
-                return
-
-            def prefetch(b, t):
-                in_h[b].copy_(frame_of(t))                    # host -> pinned
+            def prefetch(B, b, t):                        # host to pinned, then async upload
+                B.in_h[b].copy_(frame_of(t))
                 with torch.cuda.stream(cp):
-                    in_g[b].copy_(in_h[b], non_blocking=True)  # async H2D
-                e_in[b].record(cp)
+                    B.in_g[b].copy_(B.in_h[b], non_blocking=True)
+                B.e_in[b].record(cp)
 
-            def drain(frame, b):                              # deliver one finished frame
-                e_out[b].synchronize()                        # its D2H has landed
-                fr = out_h[b].clone()                         # host memcpy OUTSIDE the lock
-                with callback_lock:                           # so output gathers in parallel
-                    callback(frame, fr)
-
-            def compute(b, t):                                # GPULink FP/BP into out_g[b]
+            def compute(B, b, t):                         # returns once the projection is done
+                nonlocal now
+                now = t
                 op = self._get_operator(t)
                 if self.additive:
-                    out_g[b].zero_()   # per-frame ops add; don't accumulate across frames
-                if adjoint:
-                    op._bp(in_g[b], out_g[b])
+                    B.out_g[b].zero_()                    # frames must not accumulate
+                (op._bp if adjoint else op._fp)(B.in_g[b], B.out_g[b])
+                with torch.cuda.stream(cp):               # async download, overlaps the next projection
+                    B.out_h[b].copy_(B.out_g[b], non_blocking=True)
+                B.e_out[b].record(cp)
+
+            def drain(B, b, t):                           # deliver one finished frame
+                B.e_out[b].synchronize()
+                if collect:
+                    result[t].copy_(B.out_h[b])           # disjoint rows, no lock needed
                 else:
-                    op._fp(in_g[b], out_g[b])                 # blocks -> out_g[b] ready
+                    fr = B.out_h[b].clone()               # the callback owns its frame
+                    with callback_lock:
+                        callback(t, fr)
+                paths[t] = (dev_id, B.label)
 
-            # depth 1: GPU-resident but serial (a frame fits once, not twice).
-            if depth == 1:
-                tiling = False
+            def run_single(B):
+                t = pull()
+                while t is not None:
+                    prefetch(B, 0, t)
+                    B.e_in[0].synchronize()
+                    compute(B, 0, t)
+                    drain(B, 0, t)
+                    t = pull()
+
+            def run_double(B):
                 cur = pull()
+                if cur is not None:
+                    prefetch(B, 0, cur)
+                b, prev = 0, None                         # prev = (buffer, frame) still downloading
                 while cur is not None:
-                    try:
-                        if tiling:
-                            emit_tiled(cur); cur = pull(); continue
-                        try:
-                            prefetch(0, cur)
-                            e_in[0].synchronize()
-                            compute(0, cur)
-                            with torch.cuda.stream(cp):
-                                out_h[0].copy_(out_g[0], non_blocking=True)
-                            e_out[0].record(cp)
-                            drain(cur, 0)
-                        except torch.cuda.OutOfMemoryError:
-                            torch.cuda.empty_cache(); tiling = True
-                            emit_tiled(cur)
-                        cur = pull()
-                    except Exception as e:
-                        errors.append(f"multi-GPU thread (frame {cur}): {type(e).__name__}: {e}")
-                        torch.cuda.empty_cache(); return
-                return
-
-            # depth 2: full pipeline (H2D and D2H both overlap compute).
-            tiling = False
-            cur = pull()
-            if cur is not None:
-                prefetch(0, cur)                              # prime the pipeline
-            b = 0
-            prev = None                                       # (frame, buf) with D2H in flight
-            while cur is not None:
-                try:
-                    if tiling:                                # sticky out-of-core path
-                        if prev is not None:
-                            drain(*prev); prev = None
-                        emit_tiled(cur)
-                        cur = pull()
-                        continue
-
                     nxt = pull()
-                    nb = 1 - b
                     if nxt is not None:
-                        prefetch(nb, nxt)                     # H2D(nxt) overlaps compute(cur)
+                        prefetch(B, 1 - b, nxt)
+                    B.e_in[b].synchronize()
+                    compute(B, b, cur)
+                    if prev is not None:                  # deliver one frame behind
+                        drain(B, *prev)
+                    prev = (b, cur)
+                    cur, b = nxt, 1 - b
+                if prev is not None:
+                    drain(B, *prev)
 
-                    e_in[b].synchronize()                     # cur's input has landed
-                    try:
-                        compute(b, cur)
-                    except torch.cuda.OutOfMemoryError:
-                        torch.cuda.empty_cache()
-                        if prev is not None:
-                            drain(*prev); prev = None
-                        tiling = True                         # cur (and the rest) too big -> tile
-                        emit_tiled(cur)
-                        cur, b = nxt, nb
-                        continue
-                    with torch.cuda.stream(cp):               # async D2H(cur), overlaps next compute
-                        out_h[b].copy_(out_g[b], non_blocking=True)
-                    e_out[b].record(cp)
-                    if prev is not None:                      # deliver the frame one step behind
-                        drain(*prev)
-                    prev = (cur, b)
-                    cur, b = nxt, nb
-                except Exception as e:
-                    errors.append(f"multi-GPU thread (frame {cur}): {type(e).__name__}: {e}")
-                    torch.cuda.empty_cache()
+            def tiled(t, stage):
+                nonlocal now
+                now = t
+                stage.inp.copy_(frame_of(t))
+                self._project_tiled(t, stage.inp, stage.out, adjoint, dev_id)
+                if collect:
+                    result[t].copy_(stage.out)
+                else:
+                    fr = stage.out.clone()                # the callback owns its frame
+                    with callback_lock:
+                        callback(t, fr)
+                paths[t] = (dev_id, 'tiled')
+
+            stage = None
+            try:
+                B = alloc(2) or alloc(1)
+                if B is not None:
+                    (run_double if B.label == 'double' else run_single)(B)
                     return
-            if prev is not None:                              # drain the final frame
-                drain(*prev)
+                t = pull()
+                while t is not None:
+                    stage = stage or _HostStage(in_shape, out_shape)
+                    tiled(t, stage)
+                    t = pull()
+            except Exception as e:
+                errors.append(f"multi-GPU thread (frame {now}): {type(e).__name__}: {e}")
+                torch.cuda.empty_cache()
+            finally:
+                if stage is not None:
+                    stage.release()
 
-        # One thread per *physical* GPU: each device is driven by exactly one
-        # thread (frames pulled sequentially), so there is no concurrent same-GPU
-        # ASTRA access.  Duplicate device ids collapse to a single thread.
-        unique_devices = list(dict.fromkeys(devices))
-        threads = [threading.Thread(target=worker, args=(d,), daemon=True) for d in unique_devices]
+        # One thread per physical GPU, so no two threads drive the same device,
+        # which ASTRA does not support.
+        threads = [threading.Thread(target=worker, args=(d,), daemon=True)
+                   for d in dict.fromkeys(self._devices)]
         for th in threads:
             th.start()
         for th in threads:
@@ -698,8 +690,11 @@ class DynamicOperator:
             return data
         if data.ndim == 1:
             return data.reshape(T, R, P, C)
-        if data.ndim == 3:  # (R, T*P, C) → (T, R, P, C)
-            data = data.reshape(R, T, P, C)
+        if data.ndim == 3:  # raw view stream (R, N, C) → (T, R, P, C), grouped by the current bins
+            idx = self.scan_geometry.projection_indices.ravel()
+            if isinstance(data, torch.Tensor):
+                idx = torch.as_tensor(idx, device=data.device)
+            data = data[:, idx].reshape(R, T, P, C)
             return data.permute(1, 0, 2, 3).contiguous() if isinstance(data, torch.Tensor) \
                    else np.transpose(data, (1, 0, 2, 3))
         raise ValueError(f"Cannot coerce projection shape {tuple(data.shape)} to {(T, R, P, C)}")

@@ -251,6 +251,10 @@ class ScanGeometry:
 
         # Source id of each vector row, parallel to the vector order.
         self._proj_sources = np.tile(np.arange(S), num_views)
+        # Acquisition position of each vector row, parallel to the vector
+        # order, so rebin regroups from the acquisition order and data can be
+        # grouped exactly like the vectors.
+        self._proj_index = np.arange(self._num_projections)
 
         self._bin_size = 1
         self._num_bins = num_views
@@ -294,6 +298,7 @@ class ScanGeometry:
         # Vector scans carry no source information: one source, one firing per row.
         obj._firing_offsets = np.zeros(1)
         obj._proj_sources = np.zeros(obj._num_projections, dtype=int)
+        obj._proj_index = np.arange(obj._num_projections)
 
         obj._bin_size = 1
         obj._num_bins = obj._num_projections
@@ -353,6 +358,14 @@ class ScanGeometry:
         firing round.  With one source a view is a single projection.
         """
         all_vectors = np.vstack([self._projection_geometries[i] for i in sorted(self._projection_geometries.keys())])
+        # Back to the acquisition order first, so a rebin never compounds an
+        # earlier interleaved permutation.
+        order = np.argsort(self._proj_index, kind='stable')
+        all_vectors = all_vectors[order]
+        self._proj_index = self._proj_index[order]
+        self._proj_sources = self._proj_sources[order]
+        if self._proj_timestamps is not None:
+            self._proj_timestamps = self._proj_timestamps[order]
         S = self._num_sources or 1
         total_views = all_vectors.shape[0] // S
         if bin_size is not None and num_bins is not None:
@@ -380,6 +393,7 @@ class ScanGeometry:
             if self._proj_timestamps is not None:
                 self._proj_timestamps = self._proj_timestamps[:total_views * S].copy()
             self._proj_sources = self._proj_sources[:total_views * S].copy()
+            self._proj_index = self._proj_index[:total_views * S].copy()
             self._num_projections = total_views * S
         n_bins = total_views // bin_size
         # Re-derive the timeline from the per-firing record, like the vectors,
@@ -398,6 +412,7 @@ class ScanGeometry:
             all_vectors = all_vectors[row_order]
             self._proj_timestamps = self._proj_timestamps[row_order]
             self._proj_sources = self._proj_sources[row_order]
+            self._proj_index = self._proj_index[row_order]
         row_bin = bin_size * S
         self._projection_geometries = {i: all_vectors[i * row_bin:(i + 1) * row_bin]
                                        for i in range(n_bins)}
@@ -488,6 +503,7 @@ class ScanGeometry:
             # bins are contiguous row_bin groups in vector order, so the
             # slice's rows are [start*row_bin, stop*row_bin)
             sliced._proj_sources = self._proj_sources[start * row_bin:stop * row_bin].copy()
+            sliced._proj_index = self._proj_index[start * row_bin:stop * row_bin].copy()
 
             if self._timestamps is not None:
                 sliced._timestamps = self._timestamps[start:stop].copy()
@@ -587,6 +603,20 @@ class ScanGeometry:
     def projection_sources(self) -> np.ndarray:
         """Source id of each projection, parallel to the stacked vector order."""
         return self._proj_sources.copy()
+
+    @property
+    def projection_indices(self) -> np.ndarray:
+        """Acquisition position of every projection, one row per bin, so row t
+        selects frame t's projections from the raw stream, for contiguous and
+        interleaved bins alike."""
+        return self._proj_index.reshape(self._num_bins, -1).copy()
+
+    @property
+    def frame_centers(self) -> np.ndarray:
+        """Mean acquisition time of each frame's projections."""
+        times = (self._proj_timestamps if self._proj_timestamps is not None
+                 else self._proj_t0 + np.arange(self._num_projections) * self._proj_dt)
+        return times.reshape(self._num_bins, -1).mean(axis=1)
 
     @property
     def angular_increment(self) -> Optional[float]:
