@@ -2,21 +2,14 @@ import astra
 import tomosipo as ts
 import numpy as np
 import warnings
-from tomosipo.astra import from_astra
+import copy
 from typing import Union, Optional, Dict, List, Tuple
 
 ANGULAR_RANGE = 2*np.pi
 
 
 def _normalize_pg_type(pg_type: str) -> str:
-    """Normalize a geometry type string to lowercase base form.
-
-    Strips any trailing ``_vec`` or ``3d_vec`` suffix so callers can pass
-    ``'Cone'``, ``'cone_vec'``, ``'parallel_vec'``, etc. and always get
-    the canonical lowercase base (``'cone'``, ``'parallel'``, …).
-    ``__getitem__`` appends the ASTRA-required suffix when building the
-    projection geometry.
-    """
+    """Normalize a geometry type string to lowercase base form."""
     pg = pg_type.lower()
     if pg.endswith('3d_vec'):
         pg = pg[:-len('3d_vec')]
@@ -37,6 +30,19 @@ def _normalize_det_shape(det_shape):
     if len(det_shape) != 2:
         raise ValueError(f"det_shape must be an int or a tuple of one or two ints, got {det_shape}")
     return det_shape
+
+def _normalize_det_size(det_size):
+    """Normalize det_size to a (height, width) tuple of floats, a number s means (s, s)."""
+    if det_size is None:
+        return None
+    if isinstance(det_size, (int, float, np.number)):
+        return (float(det_size), float(det_size))
+    det_size = tuple(float(s) for s in det_size)
+    if len(det_size) == 1:
+        return (det_size[0], det_size[0])
+    if len(det_size) != 2:
+        raise ValueError(f"det_size must be a number or a tuple of one or two numbers, got {det_size}")
+    return det_size
 
 
 def is_scan(g):
@@ -72,9 +78,9 @@ def scan(
         Whether the source(s) rotate between views.
     num_views : int
         Number of views, i.e. projections per source.  A view is one firing
-        round of all declared sources.  Defaults to 360.
+        round of all declared sources. Defaults to 360.
     angular_increment : float
-        Rotation per view, in radians.  Defaults to one full rotation spread
+        Rotation per view, in radians. Defaults to one full rotation spread
         over the scan (2*pi / num_views) for a rotational scan, and 0
         otherwise.
     pg_type : str
@@ -84,7 +90,7 @@ def scan(
     det_size : float or (float, float)
         Physical detector size, defaults to det_shape (unit-sized pixels).
     pg_params : dict
-        Cone-beam parameters: 'src_orig_dist', 'src_det_dist' or 'cone_angle'.
+        Additional cone-beam parameters: 'src_orig_dist', 'src_det_dist' or 'cone_angle'.
     t0, dt : float
         Start time and view spacing.  dt defaults to 1.
     timestamps : array of float
@@ -154,9 +160,9 @@ def scan_vec(
 ):
     """Create a ScanGeometry from precomputed ASTRA projection vectors.
 
-    Each vector row is one projection (one firing), ``timestamps`` (same
-    time units as t0/dt, seconds by convention) is per row.  Lengths inside
-    ``pg_vectors`` are in the physical units of the volume geometry.
+    Each row of pg_vectors is one projection. timestamps gives one
+    time per row. Lengths in pg_vectors use the units of the volume
+    geometry.
     """
     if pg_vectors is None:
         raise ValueError("pg_vectors must be provided.")
@@ -199,7 +205,7 @@ class ScanGeometry:
         self._angular_increment = angular_increment
         self._pg_type = pg_type
         self._det_shape = _normalize_det_shape(det_shape)
-        self._det_size = det_size
+        self._det_size = _normalize_det_size(det_size)
         self._pg_params = pg_params or {}
 
         # Per-source firing time offset within a view: zeros = simultaneous
@@ -212,13 +218,15 @@ class ScanGeometry:
             offs = np.zeros(S)
         self._firing_offsets = offs
 
-        # Immutable per-firing time record, one entry per vector row
-        # (view-major, source-minor), kept parallel to the stacked vector
-        # order, rebin/unbin re-derive the per-bin timeline from it.
+        # Firing time of each vector row in view major, source minor order.
+        # None when the times lie on one uniform grid (proj_t0, proj_dt).
         if timestamps is not None:
+            # Explicit timestamps: 
             ts_arr = np.asarray(timestamps, dtype=float)
             if ts_arr.size != num_views:
                 raise ValueError("timestamps length must equal num_views.")
+            if np.any(np.diff(ts_arr) < 0):
+                raise ValueError("timestamps must be non-decreasing.")
             row_ts = (ts_arr[:, None] + offs[None, :]).ravel()
             self._proj_timestamps = row_ts
             self._timestamps = row_ts[::S].copy()
@@ -227,10 +235,7 @@ class ScanGeometry:
             self._proj_t0 = self._t0
             self._proj_dt = None
         elif S > 1:
-            # A per-row uniform grid cannot represent repeated/staggered view
-            # times, materialize the per-firing timestamps up front.  The
-            # view grid itself is still uniform, so proj_dt is kept (not
-            # None) as the rotation-rate reference for firing_offsets.
+            # No timestamps, several sources:
             t0f = float(t0)
             dtf = float(dt) if dt is not None else 1.0
             view_ts = t0f + np.arange(num_views, dtype=float) * dtf
@@ -242,6 +247,7 @@ class ScanGeometry:
             self._proj_t0 = self._t0
             self._proj_dt = dtf
         else:
+            # No timestamps, one source:
             self._timestamps = None
             self._t0 = float(t0) + float(offs[0])
             self._dt = float(dt) if dt is not None else 1.0
@@ -249,10 +255,10 @@ class ScanGeometry:
             self._proj_t0 = self._t0
             self._proj_dt = self._dt
 
-        # Source id of each vector row, parallel to the vector order.
+        # Source id of each vector row
         self._proj_sources = np.tile(np.arange(S), num_views)
-        # Acquisition position of each vector row, parallel to the vector
-        # order, so rebin regroups from the acquisition order and data can be
+        # Acquisition position of each vector row
+        # so rebin regroups from the acquisition order and data can be
         # grouped exactly like the vectors.
         self._proj_index = np.arange(self._num_projections)
 
@@ -268,7 +274,7 @@ class ScanGeometry:
                      timestamps: Optional[Union[List[float], np.ndarray]] = None):
         obj = cls.__new__(cls)
         obj._source_angles = None
-        obj._num_sources = None
+        obj._num_sources = 1
         obj._is_rotational = None
         obj._num_projections = int(pg_vectors.shape[0])
         obj._angular_increment = None
@@ -281,6 +287,8 @@ class ScanGeometry:
             ts_arr = np.asarray(timestamps, dtype=float)
             if ts_arr.size != obj._num_projections:
                 raise ValueError("timestamps length must equal number of vectors.")
+            if np.any(np.diff(ts_arr) < 0):
+                raise ValueError("timestamps must be non-decreasing.")
             obj._timestamps = ts_arr
             obj._t0 = float(ts_arr[0]) if ts_arr.size > 0 else float(t0)
             obj._dt = None
@@ -307,122 +315,104 @@ class ScanGeometry:
         return obj
 
     def _generate_projection_angles(self):
-        projection_angles = {}
+        """Angle of every projection, shape (num_views, num_sources)."""
         angular_inc = (self._angular_increment if self._angular_increment is not None
                        else ANGULAR_RANGE / max(self.num_views, 1))
-        # A source firing partway through a view has rotated further by the
-        # time it actually fires, convert its firing_offsets (a time delta)
-        # into the fraction of a view's rotation it accrues.
+        # The gantry turns one angular_inc per view, and a view lasts proj_dt.
+        # A source that fires firing_offsets seconds into its view is therefore
+        # firing_offsets / proj_dt of one angular step further along.
         if self._is_rotational and np.any(self._firing_offsets):
             if self._proj_dt is None:
                 raise ValueError(
-                    "firing_offsets has no defined angular meaning for a "
-                    "rotational scan under explicit, non-uniform timestamps "
-                    "(there is no rotation rate to convert an offset into an "
-                    "angle). Use uniform dt, or leave firing_offsets at zero."
+                    "firing_offsets on a rotational scan needs dt to convert time "
+                    "into angle. Pass dt instead of timestamps, or set firing_offsets to zero."
                 )
             offset_frac = self._firing_offsets / self._proj_dt
         else:
             offset_frac = np.zeros(self._num_sources)
-        for t in range(self.num_views):
-            angles_t = [(((base_angle + (t + offset_frac[s_idx]) * angular_inc) % ANGULAR_RANGE), s_idx)
-                        for s_idx, base_angle in enumerate(self._source_angles)]
-            projection_angles[t] = angles_t
-        return projection_angles
+        views = np.arange(self.num_views)[:, None]
+        return (np.asarray(self._source_angles) + (views + offset_frac) * angular_inc) % ANGULAR_RANGE
 
     def _generate_projection_geometries(self, projection_angles):
-        projection_geometries = {}
-        for i in range(self._num_bins):
-            start = i * self._bin_size
-            end = min(start + self._bin_size, self.num_views)
-            angles_of_bin = [angle for t in range(start, end) for angle, _ in projection_angles[t]]
-            if self._pg_type == 'parallel':
-                geometry = ts.parallel(angles=angles_of_bin, shape=self._det_shape, size=self._det_size)
-            elif self._pg_type == 'cone':
-                geometry = ts.cone(
-                    angles=angles_of_bin, shape=self._det_shape, size=self._det_size,
-                    cone_angle=self._pg_params.get('cone_angle', None),
-                    src_orig_dist=self._pg_params.get('src_orig_dist', None),
-                    src_det_dist=self._pg_params.get('src_det_dist', None)
-                )
-            else:
-                raise ValueError("Invalid geometry type. Choose 'parallel' or 'cone'.")
-            projection_geometries[i] = astra.geom_2vec(geometry.to_astra())['Vectors']
-        return projection_geometries
+        """ASTRA vectors of each view, keyed by view index."""
+        angles = projection_angles.ravel()
+        if self._pg_type == 'parallel':
+            geometry = ts.parallel(angles=angles, shape=self._det_shape, size=self._det_size)
+        elif self._pg_type == 'cone':
+            geometry = ts.cone(
+                angles=angles, shape=self._det_shape, size=self._det_size,
+                cone_angle=self._pg_params.get('cone_angle'),
+                src_orig_dist=self._pg_params.get('src_orig_dist'),
+                src_det_dist=self._pg_params.get('src_det_dist'),
+            )
+        else:
+            raise ValueError("Invalid geometry type. Choose 'parallel' or 'cone'.")
+        vectors = astra.geom_2vec(geometry.to_astra())['Vectors']
+        S = self._num_sources
+        return {t: vectors[t * S:(t + 1) * S] for t in range(self.num_views)}
 
     def rebin(self, bin_size=None, *, num_bins=None, interleaved=False, drop_last=False):
-        """Regroup the projection stream into bins of ``bin_size`` views.
+        """Regroup the projection stream into bins of bin_size views.
 
-        ``bin_size`` counts views (firing rounds), so with S sources a bin
-        holds ``bin_size * num_sources`` projections and never splits a
-        firing round.  With one source a view is a single projection.
+        bin_size counts views (firing rounds), so with S sources a bin holds bin_size * num_sources 
+        projections and never splits a firing round.  With one source a view is a single projection.
+        Give either bin_size or num_bins. interleaved=True deals the views round-robin over the bins 
+        instead of in contiguous runs, and drop_last=True discards trailing views that do not fill a bin.
         """
         all_vectors = np.vstack([self._projection_geometries[i] for i in sorted(self._projection_geometries.keys())])
-        # Back to the acquisition order first, so a rebin never compounds an
-        # earlier interleaved permutation.
-        order = np.argsort(self._proj_index, kind='stable')
+        S = self._num_sources 
+        total_views = all_vectors.shape[0] // S
+
+        if (bin_size is None) == (num_bins is None):
+            raise ValueError("Specify exactly one of bin_size or num_bins.")
+        if num_bins is not None:
+            if not 0 < num_bins <= total_views:
+                raise ValueError(f"num_bins must be between 1 and the number of views ({total_views}).")
+            bin_size = total_views // num_bins
+        if not 0 < bin_size <= total_views:
+            raise ValueError(f"bin_size must be between 1 and the number of views ({total_views}).")
+        
+        n_bins = num_bins if num_bins is not None else total_views // bin_size
+        n_views = n_bins * bin_size
+        if n_views < total_views and not drop_last:
+            raise ValueError(
+                f"{total_views} views do not split evenly into {n_bins} bins of {bin_size} "
+                f"views, a ragged last bin is not supported. Pass drop_last=True to "
+                f"discard the trailing {total_views - n_views} view(s)."
+            )
+        
+        if interleaved and self._proj_timestamps is None:
+            # A uniform grid cannot represent the permuted order. Only single source
+            # scans get here, multi-source scans store their firing times at construction.
+            self._proj_timestamps = self._proj_t0 + np.arange(len(all_vectors), dtype=float) * self._proj_dt
+
+        # Rows in acquisition order, which undoes any interleaving from a previous
+        # rebin, without the dropped trailing views.
+        order = np.argsort(self._proj_index)[:n_views * S]
+        if interleaved:
+            # Deal the views round-robin over the bins, each view keeping its S rows together.
+            view_order = np.arange(n_views).reshape(bin_size, n_bins).T.ravel()
+            order = order.reshape(n_views, S)[view_order].ravel()
         all_vectors = all_vectors[order]
         self._proj_index = self._proj_index[order]
         self._proj_sources = self._proj_sources[order]
         if self._proj_timestamps is not None:
             self._proj_timestamps = self._proj_timestamps[order]
-        S = self._num_sources or 1
-        total_views = all_vectors.shape[0] // S
-        if bin_size is not None and num_bins is not None:
-            raise ValueError("Specify either bin_size or num_bins, not both.")
-        if num_bins is not None:
-            if num_bins <= 0:
-                raise ValueError("num_bins must be a positive integer.")
-            bin_size = total_views // num_bins
-        if bin_size is None:
-            raise ValueError("Specify either bin_size or num_bins.")
-        if bin_size <= 0:
-            raise ValueError("bin_size must be a positive integer.")
-        remainder = total_views % bin_size
-        if remainder != 0:
-            if not drop_last:
-                raise ValueError(
-                    f"bin_size ({bin_size}) does not divide the number of "
-                    f"views ({total_views}), a ragged last bin is not supported. "
-                    f"Pass drop_last=True to discard the trailing {remainder} "
-                    f"view(s), or choose a dividing bin_size."
-                )
-            # Explicitly drop the remainder
-            total_views -= remainder
-            all_vectors = all_vectors[:total_views * S]
-            if self._proj_timestamps is not None:
-                self._proj_timestamps = self._proj_timestamps[:total_views * S].copy()
-            self._proj_sources = self._proj_sources[:total_views * S].copy()
-            self._proj_index = self._proj_index[:total_views * S].copy()
-            self._num_projections = total_views * S
-        n_bins = total_views // bin_size
-        # Re-derive the timeline from the per-firing record, like the vectors,
-        # so repeated rebinning does not compound.  A bin's timestamp is that
-        # of its first firing.
-        if self._proj_timestamps is None and interleaved:
-            # A uniform grid cannot represent the permuted order (S == 1 here,
-            # multi-source scans materialize at construction).
-            self._proj_timestamps = (self._proj_t0 +
-                                     np.arange(total_views, dtype=float) * self._proj_dt)
-        if interleaved:
-            # Round-robin over views, each carrying its S rows, one view
-            # permutation drives vectors, timestamps and sources alike.
-            view_order = np.concatenate([np.arange(total_views)[i::n_bins] for i in range(n_bins)])
-            row_order = (view_order[:, None] * S + np.arange(S)).ravel()
-            all_vectors = all_vectors[row_order]
-            self._proj_timestamps = self._proj_timestamps[row_order]
-            self._proj_sources = self._proj_sources[row_order]
-            self._proj_index = self._proj_index[row_order]
+        self._num_projections = n_views * S
+
         row_bin = bin_size * S
         self._projection_geometries = {i: all_vectors[i * row_bin:(i + 1) * row_bin]
                                        for i in range(n_bins)}
         self._bin_size = bin_size
         self._num_bins = n_bins
-        if bin_size > 1:
-            self._angular_increment = None
+
+
+        # Bin times are rebuilt from the per-projection times, not from the previous
+        # bin times, so repeated rebins do not drift. Each bin takes the time of its
+        # first projection.
         if self._proj_timestamps is not None:
             self._timestamps = self._proj_timestamps[::row_bin].copy()
-            self._t0 = float(self._timestamps[0]) if self._timestamps.size > 0 else self._t0
+            self._t0 = float(self._timestamps[0])
             self._dt = None
         else:
             self._timestamps = None
@@ -435,94 +425,74 @@ class ScanGeometry:
         self.rebin(1)
 
     def __repr__(self):
-        lines = ["ScanGeometry("]
-        lines.extend([
-            f"  num_sources={self._num_sources},",
-            f"  is_rotational={self._is_rotational},",
-            f"  num_projections={self._num_projections},",
-            f"  angular_increment={self._angular_increment},",
-            f"  pg_type={self._pg_type!r},",
-            f"  det_shape={self._det_shape},",
-            f"  det_size={self._det_size},",
-            f"  bin_size={self._bin_size},",
-            f"  num_bins={self._num_bins},",
-            f"  t0={self._t0},",
-            f"  dt={self._dt},",
-            f"  duration={self.duration},",
-            f"  timestamps={'array' if self._timestamps is not None else None},",
-        ])
-        lines.append(")")
-        return "\n".join(lines)
+        timestamps = 'array' if self._timestamps is not None else None
+        return (
+            "ScanGeometry(\n"
+            f"  num_sources={self._num_sources},\n"
+            f"  is_rotational={self._is_rotational},\n"
+            f"  num_projections={self._num_projections},\n"
+            f"  angular_increment={self._angular_increment},\n"
+            f"  pg_type={self._pg_type!r},\n"
+            f"  det_shape={self._det_shape},\n"
+            f"  det_size={self._det_size},\n"
+            f"  bin_size={self._bin_size},\n"
+            f"  num_bins={self._num_bins},\n"
+            f"  t0={self._t0},\n"
+            f"  dt={self._dt},\n"
+            f"  duration={self.duration},\n"
+            f"  timestamps={timestamps},\n"
+            f"  source_angles={self._source_angles},\n"
+            f"  firing_offsets={self._firing_offsets},\n"
+            f"  pg_params={self._pg_params},\n"            
+            ")"
+        )
+
 
     def __eq__(self, other):
         if not isinstance(other, ScanGeometry):
-            return False
+            return NotImplemented
         return (
-            self._projection_geometries.keys() == other._projection_geometries.keys() and
+            self._pg_type == other._pg_type and
+            self._det_shape == other._det_shape and
+            np.array_equal(self.timestamps, other.timestamps) and
+            (self._projection_geometries.keys() == other._projection_geometries.keys()) and
             all(np.array_equal(self._projection_geometries[k], other._projection_geometries[k])
                 for k in self._projection_geometries)
         )
+
 
     def __getitem__(self, index: Union[int, slice]):
         if isinstance(index, int):
             if index not in self._projection_geometries:
                 raise IndexError(f"Projection geometry for index {index} not found.")
-            if len(self.det_shape) == 2 and self.pg_type == "parallel":
-                pg_type_astra_str = self.pg_type + "3d_vec"
-            else:
-                pg_type_astra_str = self.pg_type + "_vec"
-            proj_geom = from_astra(astra.create_proj_geom(pg_type_astra_str, *self.det_shape, self._projection_geometries[index]))
-            return proj_geom
-        
+            astra_type = 'parallel3d_vec' if self._pg_type == 'parallel' else 'cone_vec'
+            return ts.astra.from_astra(astra.create_proj_geom(astra_type, *self._det_shape, self._projection_geometries[index]))
+
         elif isinstance(index, slice):
             start, stop, step = index.indices(self._num_bins)
             if step != 1:
                 raise NotImplementedError("Step slicing not supported")
-
-            sliced = self.__class__.__new__(self.__class__)
-
-            # fields inherited unchanged from parent
-            sliced._source_angles    = self._source_angles
-            sliced._num_sources      = self._num_sources
-            sliced._is_rotational    = self._is_rotational
-            sliced._angular_increment = self._angular_increment
-            sliced._pg_type          = self._pg_type
-            sliced._det_shape        = self._det_shape
-            sliced._det_size         = self._det_size
-            sliced._pg_params        = self._pg_params
-            sliced._bin_size         = self._bin_size
-
-            # fields updated for this slice
-            S = self._num_sources or 1
-            row_bin = self._bin_size * S
+            # Bins are contiguous groups of row_bin rows, so the slice keeps the rows of bins start to stop.
+            row_bin = self._bin_size * self._num_sources
+            rows = slice(start * row_bin, stop * row_bin)
+            sliced = copy.copy(self)
             sliced._projection_geometries = {i: self._projection_geometries[start + i]
                                              for i in range(stop - start)}
-            sliced._num_bins         = stop - start
-            sliced._num_projections  = (stop - start) * row_bin
-            sliced._firing_offsets   = self._firing_offsets
-            # bins are contiguous row_bin groups in vector order, so the
-            # slice's rows are [start*row_bin, stop*row_bin)
-            sliced._proj_sources = self._proj_sources[start * row_bin:stop * row_bin].copy()
-            sliced._proj_index = self._proj_index[start * row_bin:stop * row_bin].copy()
-
+            sliced._num_bins = stop - start
+            sliced._num_projections = (stop - start) * row_bin
+            sliced._proj_sources = self._proj_sources[rows].copy()
+            sliced._proj_index = self._proj_index[rows].copy()
             if self._timestamps is not None:
                 sliced._timestamps = self._timestamps[start:stop].copy()
+                sliced._proj_timestamps = self._proj_timestamps[rows].copy()
                 sliced._t0 = float(sliced._timestamps[0]) if sliced._timestamps.size > 0 else self._t0
-                sliced._dt = None
-                sliced._proj_timestamps = self._proj_timestamps[start * row_bin:
-                                                                stop * row_bin].copy()
                 sliced._proj_t0 = sliced._t0
                 sliced._proj_dt = None
             else:
-                sliced._timestamps = None
-                sliced._t0 = self._t0 + start * (self._dt or 0.0)
-                sliced._dt = self._dt
-                sliced._proj_timestamps = None
+                sliced._t0 = self._t0 + start * self._dt
                 sliced._proj_t0 = self._proj_t0 + start * self._bin_size * self._proj_dt
-                sliced._proj_dt = self._proj_dt
-
             return sliced
-        
+
         raise TypeError("Index must be an integer or a slice.")
 
     # Time helpers
@@ -536,9 +506,10 @@ class ScanGeometry:
 
     @property
     def duration(self) -> float:
+        """Time from the first frame's start to the last frame's start."""
         if self._timestamps is not None:
             return float(self._timestamps[-1] - self._timestamps[0]) if self._timestamps.size > 1 else 0.0
-        if self._dt is None or self._num_bins <= 1:
+        if self._num_bins <= 1:
             return 0.0
         return self._dt * (self._num_bins - 1)
 
@@ -547,16 +518,15 @@ class ScanGeometry:
         """Start time of each frame (the time of its first firing)."""
         if self._timestamps is not None:
             return self._timestamps.copy()
-        if self._num_bins <= 0:
-            return np.asarray([], dtype=float)
-        return self._t0 + np.arange(self._num_bins, dtype=float) * float(self._dt or 0.0)
+        return self._t0 + np.arange(self._num_bins, dtype=float) * self._dt
+
 
     def time_to_index(self, t_sec: float) -> int:
         """Return the index of the frame whose subscan interval contains t_sec.
 
         Frame i spans [timestamps[i], timestamps[i+1]).  Times before the
         first frame clamp to 0, times at or after the last frame's start
-        clamp to the last frame.
+        clamp to the last frame.  Only meaningful for contiguous binning.
         """
         ts = self.timestamps
         if ts.size == 0:
@@ -564,23 +534,20 @@ class ScanGeometry:
         return int(np.clip(np.searchsorted(ts, t_sec, side="right") - 1, 0, ts.size - 1))
 
     def index_to_time(self, idx: int) -> float:
-        """Return the start time of frame idx (clamped to the valid range)."""
-        ts = self.timestamps
-        return float(ts[int(np.clip(idx, 0, ts.size - 1))])
+        """Return the start time of frame idx."""
+        return float(self.timestamps[idx])
 
     # getters
     @property
-    def source_angles(self) -> Union[float, List[float]]:
-        if isinstance(self._source_angles, list):
-            return self._source_angles.copy()
-        return self._source_angles
+    def source_angles(self) -> Optional[List[float]]:
+        return None if self._source_angles is None else list(self._source_angles)
 
     @property
     def num_sources(self) -> int:
         return self._num_sources
 
     @property
-    def is_rotational(self) -> bool:
+    def is_rotational(self) -> Optional[bool]:  
         return self._is_rotational
 
     @property
@@ -592,7 +559,7 @@ class ScanGeometry:
     def num_views(self) -> int:
         """Number of views (= num_projections / num_sources), a view is one
         firing round of all declared sources."""
-        return self._num_projections // (self._num_sources or 1)
+        return self._num_projections // self._num_sources
 
     @property
     def firing_offsets(self) -> np.ndarray:
@@ -627,11 +594,11 @@ class ScanGeometry:
         return self._pg_type
 
     @property
-    def det_shape(self) -> Optional[Union[int, Tuple[int], Tuple[int, int]]]:
+    def det_shape(self) -> Tuple[int, int]:
         return self._det_shape
 
     @property
-    def det_size(self) -> Optional[Union[float, Tuple[float], Tuple[float, float]]]:
+    def det_size(self) -> Optional[Tuple[float, float]]:
         return self._det_size
 
     @property
@@ -639,19 +606,14 @@ class ScanGeometry:
         return self._pg_params.copy()
 
     @property
-    def bin_size(self) -> float:
+    def bin_size(self) -> int:
         return self._bin_size
 
     @property
-    def num_bins(self) -> Optional[int]:
+    def num_bins(self) -> int:
         return self._num_bins
 
     @property
     def projection_geometries(self) -> dict:
         return self._projection_geometries.copy()
 
-    @projection_geometries.setter
-    def projection_geometries(self, value):
-        if not isinstance(value, dict):
-            raise TypeError("projection_geometries must be a dictionary of projection geometries.")
-        self._projection_geometries = value

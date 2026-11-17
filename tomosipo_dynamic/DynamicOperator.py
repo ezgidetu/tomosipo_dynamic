@@ -12,7 +12,7 @@ from typing import Union
 import queue
 import threading
 
-# TEMPORARY build marker for the 2026-10-20 server run, remove afterwards.
+# DEBUG: build marker for the 2026-10-20 server run, remove afterwards.
 print(f"[tomosipo_dynamic] DynamicOperator build 2026-10-21 (pinned tiled staging, rebin follows acquisition) "
       f"from {__file__}, tomosipo {tomosipo.__version__}, astra {astra.__version__}", flush=True)
 
