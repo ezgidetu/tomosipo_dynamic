@@ -16,9 +16,11 @@ The aim of this library is to:
 1.  [Citing](#citing)
 2.  [Installation](#installation)
 3.  [Usage](#usage)
-    1.  [Create geometries and change the temporal resolution](#create-geometries-and-change-the-temporal-resolution)
-    2.  [Express algorithms succinctly](#express-algorithms-succinctly)
-    3.  [Work with sequences that do not fit in memory](#work-with-sequences-that-do-not-fit-in-memory)
+    1.  [The whole task, compared with plain tomosipo](#the-whole-task-compared-with-plain-tomosipo)
+    2.  [Create geometries and change the temporal resolution](#create-geometries-and-change-the-temporal-resolution)
+    3.  [Express algorithms succinctly](#express-algorithms-succinctly)
+    4.  [Work with sequences that do not fit in memory](#work-with-sequences-that-do-not-fit-in-memory)
+    5.  [Good to know](#good-to-know)
 4.  [Acknowledgements](#acknowledgements)
 
 # Citing
@@ -67,6 +69,45 @@ pip install git+https://github.com/ezdetum/tomosipo_dynamic.git
 Tested with ASTRA-toolbox 2.5.0, tomosipo 0.7.0, PyTorch 2.2.0 under CUDA 11.8, NumPy 1.26.4 and Python 3.12. The ASTRA-toolbox version matters for multi-GPU performance, since earlier releases scale differently on the same hardware.
 
 # Usage
+
+## The whole task, compared with plain tomosipo
+
+Forward project and backproject a movie of `T` frames, `b` views per frame. `load_frame(t)` is yours to supply. It returns frame `t`, for instance read from disk.
+
+``` python
+import numpy as np
+import tomosipo_dynamic as tsd
+
+# the whole acquisition as one geometry and one operator
+sg = tsd.scan(num_views=T * b,
+              angular_increment=2*np.pi / (T*b),
+              pg_type='parallel',
+              det_shape=det_shape)
+sg.rebin(b)                   # T frames of b views each
+tsvg = tsd.time_stacked_volume(num_bins=T, shape=vol_shape)
+A    = tsd.dynamicoperator(tsvg, sg, devices=[0, 1, 2, 3])
+
+# forward project, then reconstruct every frame
+X     = tsd.dynamic_data(tsvg, frame_fn=load_frame)
+Y     = A(X)                  # X is read one frame at a time
+X_rec = A.T(Y)
+x     = X_rec.materialize()   # the full (T, *vol_shape) array
+```
+
+The same task in plain `tomosipo` needs one operator per frame and a hand-written loop:
+
+``` python
+angles = np.linspace(0, 2*np.pi, T*b, endpoint=False)
+vg     = ts.volume(shape=vol_shape)
+A_list = [ts.operator(vg, ts.parallel(angles=angles[t*b:(t+1)*b],
+                                      shape=det_shape))
+          for t in range(T)]
+for t in range(T):
+    x_t = torch.as_tensor(load_frame(t), device="cuda")
+    X_rec[t] = A_list[t].T(A_list[t](x_t)).cpu()
+```
+
+That loop runs on one GPU, cannot handle a frame larger than GPU memory, and must be rewritten for a different temporal binning. In Tomosipo_Dynamic these are the `devices` argument, automatic tiling of an oversized frame, and one more `rebin` call.
 
 ## Create geometries and change the temporal resolution
 
@@ -121,17 +162,11 @@ for i in range(100):
     x_rec += C * A.T(R * (y - A(x_rec)))
 ```
 
-Building the operator with `devices=[0, 1, 2, 3]` spreads the frames across those GPUs, with no change to this code. The output kind follows the input kind, here a tensor on the input's device.
+Building the operator with `devices=[0, 1, 2, 3]` spreads the frames across those GPUs, with no change to this code.
 
 ## Work with sequences that do not fit in memory
 
-A `DynamicData` hands out one frame at a time, and streams through the operator frame by frame. `load_frame(t)` is yours to supply, for instance reading frame `t` from disk.
-
-``` python
-X = tsd.dynamic_data(tsvg, frame_fn=load_frame)
-Y = A(X)                      # X is read one frame at a time
-X_rec = A.T(Y)
-```
+A `DynamicData` hands out one frame at a time, and streams through the operator frame by frame, as in [the first example](#the-whole-task-compared-with-plain-tomosipo).
 
 Measurements kept as the raw view stream, of shape (rows, projections, cols), follow every later rebin.
 
@@ -145,6 +180,13 @@ A `callback` receives the output frame by frame, so the full result need never b
 ``` python
 A.T(y, callback=lambda t, frame: np.save(f"frame_{t}.npy", frame))
 ```
+
+## Good to know
+
+-   The output kind follows the input kind. A `DynamicData` gives a `DynamicData`, a torch tensor gives a tensor on the same device, and a NumPy array gives a NumPy array.
+-   On a single device, `A(X)` and `A.T(Y)` on a `DynamicData` are lazy. Frames are computed when they are read, for example by `X_rec[t]` or `X_rec.materialize()`. On several devices the result is computed during the call and collected in host memory.
+-   `A.rebin(bin_size=...)` or `A.rebin(num_bins=...)` changes the temporal resolution without building a new operator. `interleaved=True` deals the views round-robin over the frames, and `drop_last=True` discards trailing views that do not fill a frame.
+-   Results match plain `tomosipo` up to float32 rounding, about 1e-5 relative. Tomosipo_Dynamic passes the geometry to ASTRA as vectors, while `tomosipo` with angles uses ASTRA's angle-based projector. Against `tomosipo` geometries converted with `.to_vec()`, the results are bit-identical.
 
 # Acknowledgements
 
