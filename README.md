@@ -5,22 +5,19 @@ Tomosipo_Dynamic extends [Tomosipo](https://github.com/ahendriksen/tomosipo), th
 The aim of this library is to:
 
 -   Describe a whole acquisition with one geometry and one operator, instead of a list of per-frame operators
-    -   The [tsd_algorithms](https://github.com/ezdetum/tsd_algorithms) library contains reconstruction algorithms using Tomosipo_Dynamic
 -   Change the temporal resolution of a scan with a single `rebin` call
--   Handle sequences at any scale through one interface
-    -   Spread frames across GPUs with one argument
-    -   Read frames on demand, so a sequence need not fit in memory
-    -   Tile a frame larger than GPU memory
+-   Handle sequences at any scale through one interface, across GPUs, out of memory, and with frames larger than GPU memory
 -   Integrate with [PyTorch](https://pytorch.org)
+
+The [tsd_algorithms](https://github.com/ezdetum/tsd_algorithms) library contains reconstruction algorithms using Tomosipo_Dynamic.
 
 1.  [Citing](#citing)
 2.  [Installation](#installation)
 3.  [Usage](#usage)
-    1.  [The whole task, compared with plain tomosipo](#the-whole-task-compared-with-plain-tomosipo)
-    2.  [Create geometries and change the temporal resolution](#create-geometries-and-change-the-temporal-resolution)
-    3.  [Express algorithms succinctly](#express-algorithms-succinctly)
-    4.  [Work with sequences that do not fit in memory](#work-with-sequences-that-do-not-fit-in-memory)
-    5.  [Good to know](#good-to-know)
+    1.  [One geometry, one operator](#one-geometry-one-operator)
+    2.  [Change the temporal resolution](#change-the-temporal-resolution)
+    3.  [Example: SIRT on a moving object](#example-sirt-on-a-moving-object)
+    4.  [Good to know](#good-to-know)
 4.  [Acknowledgements](#acknowledgements)
 
 # Citing
@@ -70,7 +67,7 @@ Tested with ASTRA-toolbox 2.5.0, tomosipo 0.7.0, PyTorch 2.2.0 under CUDA 11.8, 
 
 # Usage
 
-## The whole task, compared with plain tomosipo
+## One geometry, one operator
 
 Forward project and backproject a movie of `T` frames, `b` views per frame. `load_frame(t)` is yours to supply. It returns frame `t`, for instance read from disk.
 
@@ -99,93 +96,86 @@ The same task in plain `tomosipo` needs one operator per frame and a hand-writte
 ``` python
 angles = np.linspace(0, 2*np.pi, T*b, endpoint=False)
 vg     = ts.volume(shape=vol_shape)
-A_list = [ts.operator(vg, ts.parallel(angles=angles[t*b:(t+1)*b],
-                                      shape=det_shape))
+A_list = [ts.operator(vg,
+                      ts.parallel(angles=angles[t*b:(t+1)*b],
+                                  shape=det_shape))
           for t in range(T)]
+
+X_rec = np.lib.format.open_memmap(
+    "X_rec.npy", mode="w+",
+    dtype=np.float32,
+    shape=(T, *vol_shape))
 for t in range(T):
-    x_t = torch.as_tensor(load_frame(t), device="cuda")
-    X_rec[t] = A_list[t].T(A_list[t](x_t)).cpu()
+    x_t = torch.as_tensor(load_frame(t),
+                          device=dev)
+    y_t = A_list[t](x_t)
+    X_rec[t] = A_list[t].T(y_t).cpu()
+    del x_t, y_t
 ```
 
-That loop runs on one GPU, cannot handle a frame larger than GPU memory, and must be rewritten for a different temporal binning. In Tomosipo_Dynamic these are the `devices` argument, automatic tiling of an oversized frame, and one more `rebin` call.
-
-## Create geometries and change the temporal resolution
-
-A `ScanGeometry` holds the whole acquisition as a stream of views, each with its own position and acquisition time. `rebin` groups the views into time frames, and every call regroups from the acquisition order, so the same scan can be rebinned at any resolution.
+That loop runs on one GPU, cannot handle a frame larger than GPU memory, and must be rewritten for a different temporal binning. In Tomosipo_Dynamic these are the `devices` argument, automatic tiling of an oversized frame, and one more `rebin` call. A `callback` takes the place of the memmap, receiving the output frame by frame so the full result is never held in memory at once:
 
 ``` python
-import numpy as np
-import tomosipo_dynamic as tsd
+A.T(Y, callback=lambda t, frame: np.save(f"frame_{t}.npy", frame))
+```
 
+## Change the temporal resolution
+
+A `ScanGeometry` holds the whole acquisition as a stream of views, each with its own position and acquisition time. `rebin` groups the views into frames, and every call regroups from the acquisition order, so the same scan can be rebinned at any resolution, also after the operator exists.
+
+``` python
 # 720 views over two rotations, 45 views per frame
 sg = tsd.scan(num_views=720, angular_increment=4 * np.pi / 720,
               pg_type="parallel", det_shape=(128, 192))
 sg.rebin(bin_size=45)
-print(sg.num_bins)            # 16
-
-# One volume per frame, and one operator for the whole sequence
 tsvg = tsd.time_stacked_volume(num_bins=sg.num_bins, shape=(128, 128, 128))
 A = tsd.dynamicoperator(tsvg, sg, devices=[0])
 print(A.domain_shape)         # (16, 128, 128, 128)
 print(A.range_shape)          # (16, 128, 45, 192)
 
-# Half the temporal resolution, with no new operator
+# half the temporal resolution, with no new operator
 A.rebin(bin_size=90)
 print(A.domain_shape)         # (8, 128, 128, 128)
 A.rebin(bin_size=45)
 ```
 
-`A[t]` is the projection operator of frame `t`, and `A[i:j]` a sub-operator over a range of frames.
-
-## Express algorithms succinctly
-
-The forward projection `A(X)` and the backprojection `A.T(Y)` act on the whole sequence, so SIRT reads as in `tomosipo`, here with a cube that moves between frames.
-
-``` python
-import torch
-
-dev = torch.device("cuda")
-
-# A cube that moves along the x axis
-X = torch.zeros(A.domain_shape, device=dev)
-for t in range(A.num_bins):
-    X[t, 50:80, 50:80, 10 + 5 * t:40 + 5 * t] = 1.0
-y = A(X)
-
-# Prepare preconditioning matrices R and C
-R = 1 / A(torch.ones_like(X)).clamp(min=1e-6)
-C = 1 / A.T(torch.ones_like(y)).clamp(min=1e-6)
-
-# Reconstruct all frames, each from its own 45 views
-x_rec = torch.zeros_like(X)
-for i in range(100):
-    x_rec += C * A.T(R * (y - A(x_rec)))
-```
-
-Building the operator with `devices=[0, 1, 2, 3]` spreads the frames across those GPUs, with no change to this code.
-
-## Work with sequences that do not fit in memory
-
-A `DynamicData` hands out one frame at a time, and streams through the operator frame by frame, as in [the first example](#the-whole-task-compared-with-plain-tomosipo).
-
-Measurements kept as the raw view stream, of shape (rows, projections, cols), follow every later rebin.
+`rebin` also takes `num_bins` instead of `bin_size`, `interleaved=True` to deal the views round-robin over the frames, and `drop_last=True` to discard trailing views that do not fill a frame. Measurements kept as the raw view stream, of shape (rows, projections, cols), follow every rebin:
 
 ``` python
 y = tsd.dynamic_data(sg, views)
 A.rebin(bin_size=90)          # y now hands out frames of 90 views
 ```
 
-A `callback` receives the output frame by frame, so the full result need never be held in memory at once.
+`A[t]` is the projection operator of frame `t`, and `A[i:j]` a sub-operator over a range of frames.
+
+## Example: SIRT on a moving object
+
+`A(X)` and `A.T(Y)` act on the whole sequence, so SIRT is written exactly as for a static scan. Here, with the 16-frame operator from above, a cube moves along the x axis:
 
 ``` python
-A.T(y, callback=lambda t, frame: np.save(f"frame_{t}.npy", frame))
+import torch
+
+dev = torch.device("cuda")
+
+X = torch.zeros(A.domain_shape, device=dev)
+for t in range(A.num_bins):
+    X[t, 50:80, 50:80, 10 + 5 * t:40 + 5 * t] = 1.0
+y = A(X)
+
+R = 1 / A(torch.ones_like(X)).clamp(min=1e-6)
+C = 1 / A.T(torch.ones_like(y)).clamp(min=1e-6)
+
+x_rec = torch.zeros_like(X)
+for i in range(100):
+    x_rec += C * A.T(R * (y - A(x_rec)))
 ```
+
+Each frame is reconstructed from its own 45 views. Building the operator with `devices=[0, 1, 2, 3]` spreads the frames across those GPUs, with no change to this code.
 
 ## Good to know
 
 -   The output kind follows the input kind. A `DynamicData` gives a `DynamicData`, a torch tensor gives a tensor on the same device, and a NumPy array gives a NumPy array.
 -   On a single device, `A(X)` and `A.T(Y)` on a `DynamicData` are lazy. Frames are computed when they are read, for example by `X_rec[t]` or `X_rec.materialize()`. On several devices the result is computed during the call and collected in host memory.
--   `A.rebin(bin_size=...)` or `A.rebin(num_bins=...)` changes the temporal resolution without building a new operator. `interleaved=True` deals the views round-robin over the frames, and `drop_last=True` discards trailing views that do not fill a frame.
 -   Results match plain `tomosipo` up to float32 rounding, about 1e-5 relative. Tomosipo_Dynamic passes the geometry to ASTRA as vectors, while `tomosipo` with angles uses ASTRA's angle-based projector. Against `tomosipo` geometries converted with `.to_vec()`, the results are bit-identical.
 
 # Acknowledgements
