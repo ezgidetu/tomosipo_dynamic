@@ -124,8 +124,8 @@ A.T(Y, callback=lambda t, frame: np.save(f"frame_{t}.npy", frame))
 A `ScanGeometry` holds the whole acquisition as a stream of views, each with its own position and acquisition time. `rebin` groups the views into frames, and every call regroups from the acquisition order, so the same scan can be rebinned at any resolution, also after the operator exists.
 
 ``` python
-# 720 views over two rotations, 45 views per frame
-sg = tsd.scan(num_views=720, angular_increment=4 * np.pi / 720,
+# 720 views over eight rotations, 45 views per frame, half a rotation each
+sg = tsd.scan(num_views=720, angular_increment=16 * np.pi / 720,
               pg_type="parallel", det_shape=(128, 192))
 sg.rebin(bin_size=45)
 tsvg = tsd.time_stacked_volume(num_bins=sg.num_bins, shape=(128, 128, 128))
@@ -170,7 +170,7 @@ for i in range(100):
     x_rec += C * A.T(R * (y - A(x_rec)))
 ```
 
-Each frame is reconstructed from its own 45 views. Building the operator with `devices=[0, 1, 2, 3]` spreads the frames across those GPUs, with no change to this code.
+Each frame is reconstructed from its own 45 views. Building the operator with `devices=[0, 1, 2, 3]` spreads the frames across those GPUs, with no change to this code. This pays off for large frames, while a small problem like this one runs faster on a single GPU.
 
 ## Good to know
 
