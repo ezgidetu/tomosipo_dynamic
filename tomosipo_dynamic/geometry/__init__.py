@@ -1,6 +1,2 @@
-from . import scan
-from .scan import ScanGeometry
-
-from .time_stacked_volume import is_timestackedvolume
-from .scan import is_scan
-
+from .scan import ScanGeometry, is_scan
+from .time_stacked_volume import TimeStackedVolumeGeometry, is_timestackedvolume

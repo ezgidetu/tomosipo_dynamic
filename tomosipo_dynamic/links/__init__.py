@@ -1,22 +1,2 @@
 from . import dynamic_base
-from . import numpy
-
-from .dynamic_base import (
-    geometry_shape,
-)
-
-
-def _is_package_available(package):
-    import importlib
-
-    try:
-        importlib.import_module(package)
-        return True
-    except ModuleNotFoundError:
-        return False
-
-
-# Import torch linking facility if torch is available.
-if _is_package_available("torch"):
-    from . import torch
-
+from .dynamic_base import dynamic_link, geometry_shape
