@@ -1,11 +1,12 @@
 import queue
 import threading
 from typing import Union
+from concurrent.futures import ThreadPoolExecutor
 
-import astra
 import numpy as np
-import tomosipo
 import torch
+import astra
+import tomosipo
 from tomosipo.astra import direct_fp, direct_bp
 from tomosipo.Data import Data
 
@@ -451,26 +452,23 @@ class DynamicOperator:
     def _project_multi_gpu(self, data, adjoint=False, callback=None, out=None):
         """Project a whole movie with several GPUs at the same time.
 
-        How the work is shared
-            Every frame is projected independently of the others, so the frames
-            can be handed out to the GPUs one by one.  All frame indices go into
-            one shared queue.  One worker thread per GPU repeatedly takes the next
-            index from the queue, projects that frame on its GPU and delivers the
-            result.  A faster GPU simply takes more frames.
+        Every frame is projected independently of the others, so the frames
+        can be handed out to the GPUs one by one. All frame indices go into
+        one shared queue. One worker thread per GPU repeatedly takes the next
+        index from the queue, projects that frame on its GPU and delivers the
+        result. 
 
-        Why threads and not processes
-            ASTRA releases Python's global interpreter lock while it projects, so
-            threads on different GPUs really run at the same time.  Each
-            projection runs on the GPU that holds its data, not on a process wide
-            current GPU, so one process can drive all GPUs.  ASTRA's own multi-GPU
-            mode, which splits a single frame across GPUs, is not used.
+        Why threads and not processes: ASTRA releases Python's global interpreter 
+        lock while it projects, so threads on different GPUs can run at the same time. 
+        ASTRA projects on the GPU where the data is, so each thread only has to keep its
+        buffers on its own GPU, and one process can use all GPUs. Note that, ASTRA's own 
+        multi-GPU mode, which splits a single frame across GPUs, is not used.
 
-        Input and output
-            data is a stacked movie (array or tensor) or a DynamicData.  With
-            callback, callback(t, frame) receives every output frame as its own
-            host tensor and nothing is returned, so the output movie is never held
-            in memory at once.  Otherwise the frames are collected into one host
-            tensor, which is returned, or copied into out.
+        data is a stacked movie (array or tensor) or a DynamicData.  With
+        callback, callback(t, frame) receives every output frame as its own
+        host tensor and nothing is returned, so the output movie is never held
+        in memory at once. Otherwise the frames are collected into one host
+        tensor, which is returned, or copied into out. 
 
         self.last_paths records the GPU and the path that projected each frame,
         as {t: (device, 'double' or 'single' or 'tiled')}.
@@ -480,9 +478,9 @@ class DynamicOperator:
 
         num_frames = self.num_bins
 
-        # Build every frame's projector now, in this thread.  Building them inside
-        # the worker threads would let several threads write to the same
-        # dictionary at once.  The workers only read it.
+        # Build every frame's projector now, in this thread. Building registers
+        # a projector in ASTRA's object registry, which is not thread-safe. The
+        # workers only use the finished projectors.
         for t in range(num_frames):
             self._get_operator(t)
 
@@ -494,7 +492,7 @@ class DynamicOperator:
             in_shape, out_shape = tuple(op0.domain_shape), tuple(op0.range_shape)
         in_numel = int(np.prod(in_shape))
 
-        # A stacked movie is brought to the (T, ...) layout once, here.
+        # A stacked movie is brought to the (T, ...) layout 
         is_dynamic = is_dynamic_data(data)
         if not is_dynamic:
             if adjoint:
@@ -502,18 +500,17 @@ class DynamicOperator:
             else:
                 data = self._coerce_domain_shape(data)
 
-        # Where the results go.  Without a callback they are collected into one
+        # Without a callback, the results are collected into one
         # host tensor for the whole output movie.
         collect = callback is None
         result = torch.empty((num_frames,) + out_shape, dtype=torch.float32) if collect else None
-        callback_lock = threading.Lock()       # the callback is called by one thread at a time
+        callback_lock = threading.Lock()  # the callback is called by one thread at a time
 
         # The shared work queue holds every frame index once.
         frame_queue = queue.Queue()
         for t in range(num_frames):
             frame_queue.put(t)
 
-        errors = []                            # messages of worker threads that failed
         self.last_paths = paths = {}
 
         def frame_of(t):
@@ -553,7 +550,6 @@ class DynamicOperator:
             # Copies between host and GPU run on their own CUDA stream, so they can
             # run while ASTRA projects.
             copy_stream = torch.cuda.Stream(device=device)
-            current = None                     # frame being projected, for the error message
 
             def allocate(depth):
                 """Set up depth buffers on this GPU, or return None if they do not
@@ -585,8 +581,6 @@ class DynamicOperator:
 
             def project(buf, b, t):
                 """Project the frame in buffer b, then start downloading the result."""
-                nonlocal current
-                current = t
                 op = self._get_operator(t)
                 if self.additive:
                     buf.out_gpu[b].zero_()     # every frame starts from zero
@@ -637,57 +631,47 @@ class DynamicOperator:
                 if previous is not None:
                     finish(buf, *previous)
 
-            stage = None                       # host buffers of the tiled path, made on first use
-            try:
-                buf = allocate(2) or allocate(1)
-                if buf is not None and buf.depth == 2:
-                    run_double(buf)
-                elif buf is not None:
-                    run_single(buf)
-                else:
-                    t = next_frame()
+            def run_tiled():
+                t = next_frame()
+                if t is None:
+                    return                     # other GPUs took every frame, pin nothing
+                stage = _TiledHostBuffers(in_shape, out_shape)
+                try:
                     while t is not None:
-                        if stage is None:
-                            stage = _TiledHostBuffers(in_shape, out_shape)
-                        current = t
                         stage.inp.copy_(frame_of(t))
                         self._project_tiled(t, stage.inp, stage.out, adjoint, dev_id)
                         deliver(t, stage.out, dev_id, 'tiled')
                         t = next_frame()
-            except Exception as e:
-                errors.append(f"multi-GPU thread (frame {current}): {type(e).__name__}: {e}")
-                torch.cuda.empty_cache()
-            finally:
-                if stage is not None:
+                finally:
                     stage.release()
+
+            buf = allocate(2) or allocate(1)
+            if buf is None:
+                run_tiled()
+            elif buf.depth == 2:
+                run_double(buf)
+            else:
+                run_single(buf)
 
         # One thread per physical GPU.  A GPU listed twice gets one thread only,
         # since ASTRA does not support two threads driving the same GPU.
         unique_devices = list(dict.fromkeys(self._devices))
-        threads = [threading.Thread(target=worker, args=(d,), daemon=True) for d in unique_devices]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()                      # wait until every frame is delivered
+        with ThreadPoolExecutor(max_workers=len(unique_devices)) as pool:
+            jobs = [pool.submit(worker, d) for d in unique_devices]
+        for job in jobs:
+            job.result()          # raises the first worker error, with its own type
 
-        if errors:
-            raise RuntimeError(errors[0])
         if not collect:
             return None
         if out is None:
             return result
 
         # Copy the collected movie into the caller's buffer.
-        if isinstance(out, torch.Tensor):
-            if self.additive:
-                out.add_(result.to(out.device))
-            else:
-                out.copy_(result.to(out.device))
+        res = result.to(out.device) if isinstance(out, torch.Tensor) else result.numpy()
+        if self.additive:
+            out += res
         else:
-            if self.additive:
-                out += result.numpy()
-            else:
-                np.copyto(out, result.numpy())
+            out[...] = res
         return out
 
     def __repr__(self):
