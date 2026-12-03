@@ -1,4 +1,4 @@
-# Tomosipo_Dynamic
+# tomosipo_dynamic
 
 Tomosipo_Dynamic extends [Tomosipo](https://github.com/ahendriksen/tomosipo), the pythonic wrapper for the ASTRA-toolbox, from a single static scan to dynamic tomography, where the object moves while it is being measured.
 
