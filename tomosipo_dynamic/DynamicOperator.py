@@ -27,7 +27,7 @@ def dynamicoperator(time_stacked_volume_geometry,
                     devices=None):
     """Create a dynamic tomographic operator as a block of tomographic operators.
 
-    A(X) and A.T(Y) return the same kind as their input.  A tensor or array
+    A(X) and A.T(Y) return the same type as their input. A tensor or array
     comes back as a tensor or array on the input's device, and a DynamicData
     gives a DynamicData. With callback=fn every output frame goes to
     fn(t, frame) on the host and None is returned. With out, out is filled
@@ -54,14 +54,13 @@ def dynamicoperator(time_stacked_volume_geometry,
         devices=devices,
     )
 
-
 class DynamicOperator:
     """
     A matrix-free dynamic tomography projection operator.
 
     With several devices, _project_multi_gpu distributes whole frames across them, one
-    worker thread per device.  With one device, frames are projected one after
-    another in the calling thread.  tsd_algorithms runs on several GPUs with
+    worker thread per device. With one device, frames are projected one after
+    another in the calling thread. tsd_algorithms runs on several GPUs with
     one process per GPU, and each process builds its own single-device copy
     of this operator, so no threads are started inside those processes.
     """
@@ -234,7 +233,8 @@ class DynamicOperator:
                 except torch.cuda.OutOfMemoryError:
                     resident = False
                 if not resident:
-                    staged = out_buf = None        # free the GPU buffers
+                    staged = None        # free the GPU buffers
+                    out_buf = None 
                     torch.cuda.empty_cache()
 
             # Tiled: the frame stays in host memory and ASTRA tiles it.
@@ -298,18 +298,7 @@ class DynamicOperator:
 
     def _check_room_on_gpu(self, data, frame_numel):
         """Before projecting a movie that is stored on a GPU, check that ASTRA
-        has room to work next to it.
-
-        Such a movie is projected on its own GPU, frame by frame. For every
-        frame ASTRA needs one extra copy of the input frame (frame_numel
-        float32 values) in GPU memory.  If that copy does not fit, ASTRA 2.5
-        returns a wrong result without an error, so a MemoryError is raised
-        instead.
-
-        No fallback is tried, because tiling also needs free GPU memory and
-        the movie itself already fills the device.  A movie on the host needs
-        no check, since ASTRA then moves frames that do not fit to the GPU in
-        slabs by itself."""
+        has room to work next to it."""
         if not (isinstance(data, torch.Tensor) and data.is_cuda):
             return                                  # host data, nothing to check
         if _room_for_astra(data.device, frame_numel):
@@ -380,16 +369,12 @@ class DynamicOperator:
         return f'cuda:{self._device_id(t)}'
 
     def assign_frames(self, frame_lists):
-        """Record which device owns which frames, in place.
+        """Set which device holds which frames, in place of the round robin default.
 
-        frame_lists[d] lists the frames of devices[d], and together the
-        lists must cover every frame exactly once.  The operator is the single
-        store of this map, so device_for and projector creation agree with
-        whatever dealt the frames.  It is set by the caller rather than chosen
-        here because the right dealing depends on how the solver's maps couple
-        frames, which the operator cannot know.  In place, like rebin, since a
-        solver already owns and mutates the operator it was given.  Cached
-        projectors are dropped so each is rebuilt on its owner's device.
+        frame_lists[d] lists the frames of devices[d], and together the lists
+        must cover every frame exactly once. device_for(t) then returns the
+        device given here. For instance, a solver whose maps couple neighbouring 
+        frames uses this to keep those frames on one device. 
         """
         if len(frame_lists) != len(self._devices):
             raise ValueError(f"{len(frame_lists)} frame lists for "
