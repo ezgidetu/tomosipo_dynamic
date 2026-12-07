@@ -7,9 +7,9 @@ The aim of this library is to:
 -   Describe a whole acquisition with one geometry and one operator, instead of a list of per-frame operators
 -   Change the temporal resolution of a scan with a single `rebin` call
 -   Handle sequences of any length, sequences larger than host memory, and frames larger than GPU memory through one interface, on one GPU or several
--   Integrate with [PyTorch](https://pytorch.org)
+-   Work directly on [PyTorch](https://pytorch.org) tensors, on the CPU or the GPU, with `A[t]` usable in tomosipo's `to_autograd`
 
-The [tsd_algorithms](https://github.com/ezdetum/tsd_algorithms) library contains reconstruction algorithms built on `tomosipo_dynamic`.
+[tsd_algorithms](https://github.com/ezdetum/tsd_algorithms) is an algorithm development framework built on `tomosipo_dynamic`, the dynamic counterpart of [ts_algorithms](https://github.com/ahendriksen/ts_algorithms). It goes beyond classical reconstruction and covers modern strategies, such as motion compensation, deep image priors, and diffusion models, in one framework.
 
 # Citing
 
@@ -186,7 +186,7 @@ The paper measures forward and backprojection of 16 to 64 frames of 256³ to 153
 | 1024³ forward projection | once | single buffer, transfers and projection in turn |
 | 1536³, 13.5 GiB | not at all | tiled by the ASTRA-Toolbox from host memory, within 7.6 GiB of GPU memory |
 
-![Speed-up of the forward projection (top) and the backprojection (bottom) on up to four GPUs over one GPU, one line per frame size](docs/dynamicoperator_multigpu_scaling.png)
+<img src="docs/dynamicoperator_multigpu_scaling.png" width="400" alt="Speed-up of the forward projection (top) and the backprojection (bottom) on up to four GPUs over one GPU, one line per frame size">
 
 The figure shows the speed-up over the same pipeline on one GPU, for sequences of 64 frames. Lines are taken at 90 views per frame, and the shaded band spans 18 to 180 views per frame.
 
