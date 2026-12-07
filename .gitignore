@@ -6,3 +6,6 @@ tomosipo_dynamic/MotionOperator_old.py
 tomosipo_dynamic/geometry/scan_old.py
 tomosipo_dynamic/DynamicOperator_wJointOp.py
 *_backup.py
+tomosipo_dynamic/.claude
+.claude
+tests/.claude

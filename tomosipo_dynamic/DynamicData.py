@@ -1,6 +1,7 @@
 import warnings
 import numpy as np
 import torch
+import tomosipo as ts
 from typing import Optional, Callable, Any
 
 from tomosipo_dynamic.links.dynamic_base import geometry_shape
@@ -30,7 +31,9 @@ class DynamicData:
     the next one.
 
     With initial_value, the data are given at once.  An array of shape
-    (T, ...) is split into its T frames.  Over a scan geometry, a 3D array of
+    (T, ...) is split into its T frames.  A single number gives a constant
+    movie, built as one frame on the first read and shared by every frame.
+    Over a scan geometry, a 3D array of
     shape (rows, projections, cols) is taken as the views in the order they
     were acquired.  Frame t then picks its projections from the current time
     bins, so the data follow every later rebin (follows_binning is True).
@@ -53,6 +56,17 @@ class DynamicData:
             views = initial_value
             self._frame_fn = lambda t: _gather(views, self.geometry.projection_indices[t])
             self.follows_binning = True
+        elif np.ndim(initial_value) == 0:
+            value = float(initial_value)
+            cached = None
+
+            def const_frame_fn(t):
+                nonlocal cached
+                if cached is None:
+                    cached = _filled_like_geom(self.geometry[t], value)
+                return cached
+
+            self._frame_fn = const_frame_fn
         else:
             frames = list(_as_numpy(initial_value))
             if len(frames) != self._T:
@@ -109,3 +123,8 @@ def _gather(views, idx):
     if isinstance(views, torch.Tensor):
         return views[:, torch.as_tensor(idx, device=views.device)]
     return np.asarray(views)[:, idx]
+
+
+def _filled_like_geom(geom, value: float) -> np.ndarray:
+    tmp = ts.link(geom, None)
+    return np.full_like(tmp.data, fill_value=value, dtype=tmp.data.dtype)

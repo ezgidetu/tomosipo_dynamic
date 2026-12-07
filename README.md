@@ -1,28 +1,19 @@
 # tomosipo_dynamic
 
-Tomosipo_Dynamic extends [Tomosipo](https://github.com/ahendriksen/tomosipo), the pythonic wrapper for the ASTRA-toolbox, from a single static scan to dynamic tomography, where the object moves while it is being measured.
+`tomosipo_dynamic` extends [tomosipo](https://github.com/ahendriksen/tomosipo), the Pythonic wrapper for the ASTRA-Toolbox, from a single static scan to dynamic tomography, where the object changes while it is being measured.
 
 The aim of this library is to:
 
 -   Describe a whole acquisition with one geometry and one operator, instead of a list of per-frame operators
 -   Change the temporal resolution of a scan with a single `rebin` call
--   Handle sequences at any scale through one interface, across GPUs, out of memory, and with frames larger than GPU memory
+-   Handle sequences of any length, sequences larger than host memory, and frames larger than GPU memory through one interface, on one GPU or several
 -   Integrate with [PyTorch](https://pytorch.org)
 
-The [tsd_algorithms](https://github.com/ezdetum/tsd_algorithms) library contains reconstruction algorithms using Tomosipo_Dynamic.
-
-1.  [Citing](#citing)
-2.  [Installation](#installation)
-3.  [Usage](#usage)
-    1.  [One geometry, one operator](#one-geometry-one-operator)
-    2.  [Change the temporal resolution](#change-the-temporal-resolution)
-    3.  [Example: SIRT on a moving object](#example-sirt-on-a-moving-object)
-    4.  [Good to know](#good-to-know)
-4.  [Acknowledgements](#acknowledgements)
+The [tsd_algorithms](https://github.com/ezdetum/tsd_algorithms) library contains reconstruction algorithms built on `tomosipo_dynamic`.
 
 # Citing
 
-If you use Tomosipo_Dynamic in scientific publications, please cite our paper, currently a preprint:
+If you use `tomosipo_dynamic` in scientific publications, please cite our paper, currently a preprint:
 
 ``` bibtex
 @Misc{demircan-tureyen-2026-tomosipodynamic,
@@ -34,7 +25,7 @@ If you use Tomosipo_Dynamic in scientific publications, please cite our paper, c
 }
 ```
 
-Tomosipo_Dynamic builds on `tomosipo`, so please also cite [the tomosipo paper](https://doi.org/10.1364/oe.439909):
+`tomosipo_dynamic` builds on `tomosipo`, so please also cite [the tomosipo paper](https://doi.org/10.1364/oe.439909):
 
 ``` bibtex
 @Article{hendriksen-2021-tomos,
@@ -55,7 +46,7 @@ Tomosipo_Dynamic builds on `tomosipo`, so please also cite [the tomosipo paper](
 
 # Installation
 
-A minimal installation requires a CUDA GPU, Python, PyTorch and NumPy below version 2. Tomosipo 0.7.0 is available as a git tag only, so install it first:
+A minimal installation requires a CUDA GPU, Python, PyTorch and NumPy below version 2. Install the ASTRA-Toolbox and tomosipo 0.7.0, which is available as a git tag only, before `tomosipo_dynamic`:
 
 ```
 pip install astra-toolbox==2.5.0
@@ -63,13 +54,13 @@ pip install git+https://github.com/ahendriksen/tomosipo.git@v0.7.0
 pip install git+https://github.com/ezdetum/tomosipo_dynamic.git
 ```
 
-Tested with ASTRA-toolbox 2.5.0, tomosipo 0.7.0, PyTorch 2.2.0 under CUDA 11.8, NumPy 1.26.4 and Python 3.12. The ASTRA-toolbox version matters for multi-GPU performance, since earlier releases scale differently on the same hardware.
+Tested with ASTRA-Toolbox 2.5.0, tomosipo 0.7.0, PyTorch 2.2.0 under CUDA 11.8, NumPy 1.26.4 and Python 3.12. The ASTRA-Toolbox version matters for multi-GPU performance, since earlier releases scale differently on the same hardware.
 
 # Usage
 
-## One geometry, one operator
+## Forward and backprojection
 
-Forward project and backproject a movie of `T` frames, `b` views per frame. `load_frame(t)` is yours to supply. It returns frame `t`, for instance read from disk.
+Forward project and backproject a movie of `T` frames, `b` views per frame, with frames of shape `vol_shape` and a detector of shape `det_shape`. `load_frame(t)` is yours to supply. It returns frame `t`, for instance read from disk.
 
 ``` python
 import numpy as np
@@ -94,6 +85,10 @@ x     = X_rec.materialize()   # the full (T, *vol_shape) array
 The same task in plain `tomosipo` needs one operator per frame and a hand-written loop:
 
 ``` python
+import tomosipo as ts
+import torch
+
+dev    = torch.device("cuda")
 angles = np.linspace(0, 2*np.pi, T*b, endpoint=False)
 vg     = ts.volume(shape=vol_shape)
 A_list = [ts.operator(vg,
@@ -113,7 +108,7 @@ for t in range(T):
     del x_t, y_t
 ```
 
-That loop runs on one GPU, cannot handle a frame larger than GPU memory, and must be rewritten for a different temporal binning. In Tomosipo_Dynamic these are the `devices` argument, automatic tiling of an oversized frame, and one more `rebin` call. A `callback` takes the place of the memmap, receiving the output frame by frame so the full result is never held in memory at once:
+In that loop every transfer blocks, it runs on one GPU, and it cannot handle a frame larger than GPU memory, since the ASTRA-Toolbox only tiles an oversized volume when the data sits on the host. A different temporal binning means rewriting it. In `tomosipo_dynamic` the transfers overlap the projections, more GPUs are the `devices` argument, an oversized frame is tiled on its own, and a new binning is one more `rebin` call. A `callback` takes the place of the memmap, receiving the output frame by frame so the full result is never held in memory at once:
 
 ``` python
 A.T(Y, callback=lambda t, frame: np.save(f"frame_{t}.npy", frame))
@@ -121,7 +116,7 @@ A.T(Y, callback=lambda t, frame: np.save(f"frame_{t}.npy", frame))
 
 ## Change the temporal resolution
 
-A `ScanGeometry` holds the whole acquisition as a stream of views, each with its own position and acquisition time. `rebin` groups the views into frames, and every call regroups from the acquisition order, so the same scan can be rebinned at any resolution, also after the operator exists.
+A `ScanGeometry` holds the whole acquisition as a stream of views, each with its own position in the acquisition and its own acquisition time. `rebin` groups the views into frames, and every call regroups from the acquisition order, so the same scan can be rebinned at any temporal resolution, also after the operator exists.
 
 ``` python
 # 720 views over eight rotations, 45 views per frame, half a rotation each
@@ -133,18 +128,21 @@ A = tsd.dynamicoperator(tsvg, sg, devices=[0])
 print(A.domain_shape)         # (16, 128, 128, 128)
 print(A.range_shape)          # (16, 128, 45, 192)
 
-# half the temporal resolution, with no new operator
+# half the temporal resolution
 A.rebin(bin_size=90)
 print(A.domain_shape)         # (8, 128, 128, 128)
 A.rebin(bin_size=45)
 ```
 
-`rebin` also takes `num_bins` instead of `bin_size`, `interleaved=True` to deal the views round-robin over the frames, and `drop_last=True` to discard trailing views that do not fill a frame. Measurements kept as the raw view stream, of shape (rows, projections, cols), follow every rebin:
+`rebin` also takes `num_bins` instead of `bin_size`, `interleaved=True` to deal the views round robin over the frames, and `drop_last=True` to discard trailing views that do not fill a frame. Measurements kept as the raw projection stream, of shape (rows, projections, cols), follow every rebin:
 
 ``` python
 y = tsd.dynamic_data(sg, views)
 A.rebin(bin_size=90)          # y now hands out frames of 90 views
+A.rebin(bin_size=45)          # back to 45 views for the example below
 ```
+
+The operator also accepts such an array directly, as in `A.T(views)`, and groups it by the current bins.
 
 `A[t]` is the projection operator of frame `t`, and `A[i:j]` a sub-operator over a range of frames.
 
@@ -172,12 +170,36 @@ for i in range(100):
 
 Each frame is reconstructed from its own 45 views. Building the operator with `devices=[0, 1, 2, 3]` spreads the frames across those GPUs, with no change to this code. This pays off for large frames, while a small problem like this one runs faster on a single GPU.
 
-## Good to know
+## Notes
 
--   The output kind follows the input kind. A `DynamicData` gives a `DynamicData`, a torch tensor gives a tensor on the same device, and a NumPy array gives a NumPy array.
--   On a single device, `A(X)` and `A.T(Y)` on a `DynamicData` are lazy. Frames are computed when they are read, for example by `X_rec[t]` or `X_rec.materialize()`. On several devices the result is computed during the call and collected in host memory.
--   Results match plain `tomosipo` up to float32 rounding, about 1e-5 relative. Tomosipo_Dynamic passes the geometry to ASTRA as vectors, while `tomosipo` with angles uses ASTRA's angle-based projector. Against `tomosipo` geometries converted with `.to_vec()`, the results are bit-identical.
+-   The output type follows the input type. A `DynamicData` gives a `DynamicData`, a torch tensor gives a tensor on the same device, and a NumPy array gives a NumPy array. With `out=`, a preallocated array or tensor is filled in place instead.
+-   On a single device, `A(X)` and `A.T(Y)` on a `DynamicData` are lazy. Frames are computed when they are read, for example by `X_rec[t]` or `X_rec.materialize()`. These frames share one buffer, so copy a frame, `X_rec[t].clone()`, if you keep it while reading the next one. On several devices the result is computed during the call and collected in host memory.
+-   Results match plain `tomosipo` up to float32 rounding, about 1e-5 relative. `tomosipo_dynamic` passes the geometry to the ASTRA-Toolbox as vectors, while `tomosipo` with angles uses its angle-based projector. Against `tomosipo` geometries converted with `.to_vec()`, the results are bit-identical.
+
+# Performance
+
+The paper measures forward and backprojection of 16 to 64 frames of 256³ to 1536³ voxels, at 18 to 180 views per frame, on one to four NVIDIA GeForce GTX 1080 Ti GPUs with 11 GB each. The frame sizes are chosen so that every memory regime of the operator occurs:
+
+| Frame | Fits on one GPU | Path the operator takes |
+|---|---|---|
+| 256³, 512³, 1024³ backprojection | twice | double buffered, the transfers of one frame overlap the projection of the next |
+| 1024³ forward projection | once | single buffer, transfers and projection in turn |
+| 1536³, 13.5 GiB | not at all | tiled by the ASTRA-Toolbox from host memory, within 7.6 GiB of GPU memory |
+
+![Speed-up of the forward projection (top) and the backprojection (bottom) on up to four GPUs over one GPU, one line per frame size](docs/dynamicoperator_multigpu_scaling.png)
+
+The figure shows the speed-up over the same pipeline on one GPU, for sequences of 64 frames. Lines are taken at 90 views per frame, and the shaded band spans 18 to 180 views per frame.
+
+| Measurement | Result |
+|---|---|
+| Forward projection, 4 GPUs over 1 GPU | 2.8 to 3.5× |
+| Backprojection, 4 GPUs over 1 GPU | 1.4 to 1.9× |
+| Result on 4 GPUs | bitwise identical to 1 GPU |
+
+The backprojection returns a full volume to the host for every frame, so it scales less at every size. Since a frame that exceeds a GPU is tiled on it while whole frames are distributed across GPUs, out-of-core frames and multi-GPU distribution combine through the same call.
+
+[tests/benchmark_dynamicoperator_casestudy.py](tests/benchmark_dynamicoperator_casestudy.py) reproduces the figure. Run without options, it covers the grid of the figure, which takes about 3 hours on four GPUs.
 
 # Acknowledgements
 
-Tomosipo_Dynamic adapts a large portion of its code from [tomosipo](https://github.com/ahendriksen/tomosipo), developed by the Computational Imaging group at CWI. See [NOTICE.txt](NOTICE.txt).
+`tomosipo_dynamic` adapts a large portion of its code from [tomosipo](https://github.com/ahendriksen/tomosipo), developed by the Computational Imaging group at CWI. See [NOTICE.txt](NOTICE.txt).
