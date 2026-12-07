@@ -108,7 +108,7 @@ for t in range(T):
     del x_t, y_t
 ```
 
-In that loop every transfer blocks, it runs on one GPU, and it cannot handle a frame larger than GPU memory, since the ASTRA-Toolbox only tiles an oversized volume when the data sits on the host. A different temporal binning means rewriting it. In `tomosipo_dynamic` the transfers overlap the projections, more GPUs are the `devices` argument, an oversized frame is tiled on its own, and a new binning is one more `rebin` call. A `callback` takes the place of the memmap, receiving the output frame by frame so the full result is never held in memory at once:
+In that loop every transfer blocks, it runs on one GPU, and it cannot handle a frame larger than GPU memory, since the ASTRA-Toolbox only tiles an oversized volume when the data sits on the host. Moreover, a different temporal binning means rewriting it. In `tomosipo_dynamic` the transfers overlap the projections, more GPUs are the `devices` argument, an oversized frame is tiled on its own, and a new binning is one more `rebin` call. A `callback` takes the place of the memmap, receiving the output frame by frame so the full result is never held in memory at once:
 
 ``` python
 A.T(Y, callback=lambda t, frame: np.save(f"frame_{t}.npy", frame))
@@ -174,7 +174,7 @@ Each frame is reconstructed from its own 45 views. Building the operator with `d
 
 -   The output type follows the input type. A `DynamicData` gives a `DynamicData`, a torch tensor gives a tensor on the same device, and a NumPy array gives a NumPy array. With `out=`, a preallocated array or tensor is filled in place instead.
 -   On a single device, `A(X)` and `A.T(Y)` on a `DynamicData` are lazy. Frames are computed when they are read, for example by `X_rec[t]` or `X_rec.materialize()`. These frames share one buffer, so copy a frame, `X_rec[t].clone()`, if you keep it while reading the next one. On several devices the result is computed during the call and collected in host memory.
--   Results match plain `tomosipo` up to float32 rounding, about 1e-5 relative. `tomosipo_dynamic` passes the geometry to the ASTRA-Toolbox as vectors, while `tomosipo` with angles uses its angle-based projector. Against `tomosipo` geometries converted with `.to_vec()`, the results are bit-identical.
+-   Results match plain `tomosipo` up to float32 rounding. `tomosipo_dynamic` passes the geometry to the ASTRA-Toolbox as vectors, so with `tomosipo` geometries converted by `.to_vec()` the results are bit-identical.
 
 # Performance
 
