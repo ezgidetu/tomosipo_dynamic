@@ -186,7 +186,7 @@ The paper measures forward and backprojection of 16 to 64 frames of 256³ to 153
 | 1024³ forward projection | once | single buffer, transfers and projection in turn |
 | 1536³, 13.5 GiB | not at all | tiled by the ASTRA-Toolbox from host memory, within 7.6 GiB of GPU memory |
 
-<img src="docs/dynamicoperator_multigpu_scaling.png" width="400" alt="Speed-up of the forward projection (top) and the backprojection (bottom) on up to four GPUs over one GPU, one line per frame size">
+<img src="docs/dynamicoperator_multigpu_scaling.png" width="800" alt="Speed-up of the forward projection (left) and the backprojection (right) on up to four GPUs over one GPU, one line per frame size">
 
 The figure shows the speed-up over the same pipeline on one GPU, for sequences of 64 frames. Lines are taken at 90 views per frame, and the shaded band spans 18 to 180 views per frame.
 
