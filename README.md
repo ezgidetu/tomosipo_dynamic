@@ -104,11 +104,7 @@ for t in range(T):
     del x_t, y_t
 ```
 
-In that loop every transfer blocks, it runs on one GPU, and it cannot handle a frame larger than GPU memory, since the ASTRA-Toolbox only tiles an oversized volume when the data sits on the host. Moreover, a different temporal binning means rewriting it. In `tomosipo_dynamic` the transfers overlap the projections, more GPUs are the `devices` argument, an oversized frame is tiled on its own, and a new binning is one more `rebin` call. Saving works as in the loop, a `callback` receives each output frame as soon as it is computed, so the full result is never held in memory at once:
-
-``` python
-A.T(Y, callback=lambda t, frame: np.save(f"frame_{t}.npy", frame))
-```
+In that loop every transfer blocks, it runs on one GPU, and it cannot handle a frame larger than GPU memory, since the ASTRA-Toolbox only tiles an oversized volume when the data sits on the host. Moreover, a different temporal binning means rewriting it. In `tomosipo_dynamic` the transfers overlap the projections, more GPUs are the `devices` argument, an oversized frame is tiled on its own, and a new binning is one more `rebin` call.
 
 ## Change the temporal resolution
 
@@ -168,7 +164,7 @@ Each frame is reconstructed from its own 45 views. Building the operator with `d
 
 ## Notes
 
--   The output type follows the input type. A `DynamicData` gives a `DynamicData`, a torch tensor gives a tensor on the same device, and a NumPy array gives a NumPy array. With `out=`, a preallocated array or tensor is filled in place instead.
+-   The output type follows the input type. A `DynamicData` gives a `DynamicData`, a torch tensor gives a tensor on the same device, and a NumPy array gives a NumPy array. With `out=`, a preallocated array or tensor is filled in place instead. With `callback=fn`, each output frame is passed to `fn(t, frame)` as soon as it is computed and nothing is returned, so the full result is never held in memory.
 -   On a single device, `A(X)` and `A.T(Y)` on a `DynamicData` are lazy. Frames are computed when they are read, for example by `X_rec[t]` or `X_rec.materialize()`. These frames share one buffer, so copy a frame, `X_rec[t].clone()`, if you keep it while reading the next one. On several devices the result is computed during the call and collected in host memory.
 -   Results match plain `tomosipo` up to float32 rounding. `tomosipo_dynamic` passes the geometry to the ASTRA-Toolbox as vectors, so with `tomosipo` geometries converted by `.to_vec()` the results are bit-identical.
 
