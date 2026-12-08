@@ -126,7 +126,7 @@ print(A.domain_shape)         # (8, 128, 128, 128)
 A.rebin(bin_size=45)
 ```
 
-`rebin` also takes `num_bins` instead of `bin_size`, `interleaved=True` to deal the views round robin over the frames, and `drop_last=True` to discard trailing views that do not fill a frame. Measurements kept as the raw projection stream, of shape (rows, projections, cols), follow every rebin:
+`rebin` can also deal the views round robin over the frames, with `interleaved=True`. Measurements kept as the raw projection stream, of shape (rows, projections, cols), follow every rebin:
 
 ``` python
 y = tsd.dynamic_data(sg, views)
@@ -140,7 +140,7 @@ The operator also accepts such an array directly, as in `A.T(views)`, and groups
 
 ## Example: SIRT on a moving object
 
-`A(X)` and `A.T(Y)` act on the whole sequence, so SIRT is written exactly as for a static scan. Here, with the 16-frame operator from above, a cube moves along the x axis:
+`A(X)` and `A.T(Y)` act on the whole sequence, so SIRT can be written exactly as for a static scan. Here, with the 16-frame operator from above, a cube moves along the x axis:
 
 ``` python
 import torch
