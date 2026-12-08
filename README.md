@@ -96,19 +96,15 @@ A_list = [ts.operator(vg,
                                   shape=det_shape))
           for t in range(T)]
 
-X_rec = np.lib.format.open_memmap(
-    "X_rec.npy", mode="w+",
-    dtype=np.float32,
-    shape=(T, *vol_shape))
 for t in range(T):
     x_t = torch.as_tensor(load_frame(t),
                           device=dev)
     y_t = A_list[t](x_t)
-    X_rec[t] = A_list[t].T(y_t).cpu()
+    np.save(f"frame_{t}.npy", A_list[t].T(y_t).cpu())
     del x_t, y_t
 ```
 
-In that loop every transfer blocks, it runs on one GPU, and it cannot handle a frame larger than GPU memory, since the ASTRA-Toolbox only tiles an oversized volume when the data sits on the host. Moreover, a different temporal binning means rewriting it. In `tomosipo_dynamic` the transfers overlap the projections, more GPUs are the `devices` argument, an oversized frame is tiled on its own, and a new binning is one more `rebin` call. A `callback` takes the place of the memmap, receiving the output frame by frame so the full result is never held in memory at once:
+In that loop every transfer blocks, it runs on one GPU, and it cannot handle a frame larger than GPU memory, since the ASTRA-Toolbox only tiles an oversized volume when the data sits on the host. Moreover, a different temporal binning means rewriting it. In `tomosipo_dynamic` the transfers overlap the projections, more GPUs are the `devices` argument, an oversized frame is tiled on its own, and a new binning is one more `rebin` call. Saving works as in the loop, a `callback` receives each output frame as soon as it is computed, so the full result is never held in memory at once:
 
 ``` python
 A.T(Y, callback=lambda t, frame: np.save(f"frame_{t}.npy", frame))

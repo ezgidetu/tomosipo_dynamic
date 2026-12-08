@@ -47,18 +47,6 @@ X_rec = A.T(Y)
 x = X_rec.materialize()
 check("materialize gives the full (T, *vol_shape) array", tuple(x.shape) == (T, *vol_shape), tuple(x.shape))
 
-angles = np.linspace(0, 2*np.pi, T*b, endpoint=False)
-vg = ts.volume(shape=vol_shape)
-pgs = [ts.parallel(angles=angles[t*b:(t+1)*b], shape=det_shape) for t in range(T)]
-for name, geoms in (("angles", pgs), ("to_vec()", [pg.to_vec() for pg in pgs])):
-    A_list = [ts.operator(vg, pg) for pg in geoms]
-    x_ts = np.stack([A_list[t].T(A_list[t](load_frame(t))) for t in range(T)])
-    d = rel(x, x_ts)
-    if name == "angles":
-        check("matches plain tomosipo up to float32 rounding", d < 1e-4, f"(max rel. diff {d:.1e})")
-    else:
-        check("bit-identical to plain tomosipo with to_vec()", d == 0.0, f"(max rel. diff {d:.1e})")
-
 print("Change the temporal resolution")
 # 720 views over eight rotations, 45 views per frame, half a rotation each
 sg = tsd.scan(num_views=720, angular_increment=16 * np.pi / 720,
@@ -139,6 +127,18 @@ check("out= is filled in place", A(x_np, out=out) is out and np.array_equal(out,
 f_a = lazy[0]
 f_b = lazy[1]
 check("lazy frames on one device share one buffer", f_a.data_ptr() == f_b.data_ptr())
+
+angles = np.linspace(0, 2*np.pi, T*b, endpoint=False)
+vg = ts.volume(shape=vol_shape)
+pgs = [ts.parallel(angles=angles[t*b:(t+1)*b], shape=det_shape) for t in range(T)]
+for name, geoms in (("angles", pgs), ("to_vec()", [pg.to_vec() for pg in pgs])):
+    A_list = [ts.operator(vg, pg) for pg in geoms]
+    x_ts = np.stack([A_list[t].T(A_list[t](load_frame(t))) for t in range(T)])
+    d = rel(x, x_ts)
+    if name == "angles":
+        check("matches plain tomosipo up to float32 rounding", d < 1e-4, f"(max rel. diff {d:.1e})")
+    else:
+        check("bit-identical to plain tomosipo with to_vec()", d == 0.0, f"(max rel. diff {d:.1e})")
 
 print("ALL README EXAMPLES OK" if ok else "SOME README EXAMPLES FAILED")
 raise SystemExit(0 if ok else 1)
