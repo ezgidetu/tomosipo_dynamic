@@ -182,12 +182,6 @@ The paper measures forward and backprojection of 16 to 64 frames of 256³ to 153
 
 The figure shows the speed-up over the same pipeline on one GPU, for sequences of 64 frames. Lines are taken at 90 views per frame, and the shaded band spans 18 to 180 views per frame.
 
-| Measurement | Result |
-|---|---|
-| Forward projection, 4 GPUs over 1 GPU | 2.8 to 3.5× |
-| Backprojection, 4 GPUs over 1 GPU | 1.4 to 1.9× |
-| Result on 4 GPUs | bitwise identical to 1 GPU |
-
 The backprojection returns a full volume to the host for every frame, so it scales less at every size. Since a frame that exceeds a GPU is tiled on it while whole frames are distributed across GPUs, out-of-core frames and multi-GPU distribution combine through the same call.
 
 [tests/benchmark_dynamicoperator_casestudy.py](tests/benchmark_dynamicoperator_casestudy.py) reproduces the figure. Run without options, it covers the grid of the figure, which takes about 3 hours on four GPUs.
